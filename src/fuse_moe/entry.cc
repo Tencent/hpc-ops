@@ -110,10 +110,11 @@ torch::Tensor fuse_moe_w4a8_entry(const torch::Tensor &x, const torch::Tensor &w
                   w2.sizes() == at::IntArrayRef({experts, intermediate / 64, 8 * hidden}),
               "packed W13 and W2 shapes must match E, H and I");
   TORCH_CHECK(s13.sizes() == at::IntArrayRef({experts, hidden / 32, 2 * intermediate}) &&
-                  s2.sizes() == at::IntArrayRef({experts, intermediate / 32, hidden}) &&
-                  ss13.sizes() == at::IntArrayRef({experts}) &&
-                  ss2.sizes() == at::IntArrayRef({experts}),
+                  s2.sizes() == at::IntArrayRef({experts, intermediate / 32, hidden}),
               "weight scales must match the corresponding packed weights");
+  TORCH_CHECK(ss13.sizes() == at::IntArrayRef({experts, 2 * intermediate}) &&
+                  ss2.sizes() == at::IntArrayRef({experts, hidden}),
+              "common weight scales must have shape [E,2I] for W13 and [E,H] for W2");
   TORCH_CHECK(topk_ids.scalar_type() == at::kInt && topk_ids.dim() == 2 &&
                   topk_ids.size(0) == x.size(0) && topk_ids.size(1) >= 1 &&
                   topk_ids.size(1) <= 16 && topk_ids.size(1) <= experts &&

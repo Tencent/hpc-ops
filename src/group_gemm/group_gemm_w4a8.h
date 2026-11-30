@@ -22,7 +22,7 @@ W4A8GemmPlan group_gemm_w4a8_plan(int expanded_rows, int n, int k, bool gate_up)
 // x: FP8 [source_rows,K]; x_scale: FP32 [source_rows,K/128].
 // w4: native packed-K int32 [E,K/64,8*N]; relative: opaque uint8 [E,K/32,N],
 // physically [E,K128,N64,warp4,lane_group8,K32_4,rowpair2].
-// common_scale: FP32 [E], from strict preparation, with no implicit /64 factor.
+// common_scale: FP32 [E,N] in logical output-column order (gate then up for W13).
 // seqlens/cu_seqlens and int4 task_map use the original hpc format.
 // Each task is (expert, local_m_tile, n_tile,0); tail tasks have expert=-1.
 

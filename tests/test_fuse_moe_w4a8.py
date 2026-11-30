@@ -230,8 +230,14 @@ def _make_shape_case(num_experts, hidden, intermediate, top_k):
             device="cuda",
             generator=generator,
         )
+        # Different channel scales expose wrong row indices in the GEMM
+        # epilogue. A few channels cross the 11-step expert-wide window
+        # while each individual row still fits without requantization.
+        scale[:, 1::7, :] += 2
+        scale[:, [0, n // 2 + 7, n - 1], :] -= 13
         raw[name] = weight, scale
-        packed, relative, common = prepare_w4a8_weights(weight, scale)
+        packed, relative, common = prepare_w4a8_weights(weight, scale, strict=True)
+        assert common.shape == (len(selected), n)
         for tensor, inactive_value in ((packed, 0), (relative, 1), (common, 1)):
             full = tensor.new_full((num_experts, *tensor.shape[1:]), inactive_value)
             full.index_copy_(0, active, tensor)
@@ -322,6 +328,48 @@ def test_w4a8_hy4_clamped_graph_updates_high_expert_routes(hy4_moe_case, m):
 
 
 @requires_sm90
+@pytest.mark.parametrize("projection", ["w13", "w2"])
+def test_w4a8_within_row_humming_rounding_matches_bf16(projection):
+    width = 256
+    x = torch.zeros((1, width), device="cuda", dtype=torch.bfloat16)
+    x[0, 0] = 1
+    w13 = x.new_zeros((1, 2 * width, width // 2), dtype=torch.uint8)
+    w2 = x.new_zeros((1, width, width // 2), dtype=torch.uint8)
+    s13 = x.new_full((1, 2 * width, width // 32), 127, dtype=torch.uint8)
+    s2 = x.new_full((1, width, width // 32), 127, dtype=torch.uint8)
+    ids = x.new_zeros((1, 1), dtype=torch.int32)
+    weights = x.new_ones((1, 1), dtype=torch.float32)
+    w13[0, 0, 0] = w13[0, width, 0] = w2[0, 0, 0] = 2  # E2M1 +1.
+    gate = F.silu(x.new_tensor(1.0, dtype=torch.float32)).bfloat16()
+    if projection == "w13":
+        x[0, 32] = 2.0**-13
+        w13[0, 0, 16] = 2
+        s13[0, 0, 1] = 140
+        expected_value = F.silu(x.new_tensor(3.0, dtype=torch.float32)).bfloat16()
+    else:
+        # W13 emits gate and gate*2^-13 into different K32 groups of W2.
+        x[0, 1] = 2.0**-13
+        w13[0, 32, 0], w13[0, width + 32, 0] = 2, 0x20
+        w2[0, 0, 16] = 2
+        s2[0, 0, 1] = 140
+        expected_value = (gate.float() * 3).bfloat16()
+
+    raw = {"w13": (w13, s13), "w2": (w2, s2)}
+    prepared = {name: prepare_w4a8_weights(*tensors) for name, tensors in raw.items()}
+    for name, (_, scales, common) in prepared.items():
+        assert scales.ndim == 3
+        assert common.shape == (1, raw[name][0].size(1))
+
+    # The floor rises from 127 to 129. E2M1 +0.25 is a tie at the new
+    # scale, and Humming rounds to +0.5, doubling the low-group weight.
+    expected = torch.zeros_like(x)
+    expected[0, 0] = expected_value
+    assert torch.equal(
+        hpc.fuse_moe_w4a8(x, *prepared["w13"], *prepared["w2"], ids, weights), expected
+    )
+
+
+@requires_sm90
 def test_w4a8_moe_rejects_invalid_clamp(moe_case):
     arguments, _ = moe_case(1, 8)
     with pytest.raises(RuntimeError, match="swiglu_limit"):
@@ -394,16 +442,17 @@ def test_w4a8_moe_rejects_unsupported_shape(experts, hidden, intermediate, messa
     s13 = x.new_empty((experts, hidden // 32, 2 * intermediate), dtype=torch.uint8)
     w2 = x.new_empty((experts, intermediate // 64, 8 * hidden), dtype=torch.int32)
     s2 = x.new_empty((experts, intermediate // 32, hidden), dtype=torch.uint8)
-    common = x.new_empty((experts,), dtype=torch.float32)
+    common13 = x.new_empty((experts, 2 * intermediate), dtype=torch.float32)
+    common2 = x.new_empty((experts, hidden), dtype=torch.float32)
     ids = x.new_zeros((1, 1), dtype=torch.int32)
     weights = x.new_ones((1, 1), dtype=torch.float32)
     with pytest.raises(RuntimeError, match=message):
-        hpc.fuse_moe_w4a8(x, w13, s13, common, w2, s2, common, ids, weights)
+        hpc.fuse_moe_w4a8(x, w13, s13, common13, w2, s2, common2, ids, weights)
 
 
 @requires_sm90
 @pytest.mark.parametrize(
-    "invalid", ["input_dtype", "weight_dtype", "scale_shape", "ids", "weights"]
+    "invalid", ["input_dtype", "weight_dtype", "scale_shape", "expert_scale", "ids", "weights"]
 )
 def test_w4a8_moe_rejects_invalid_metadata(moe_case, invalid):
     arguments, _ = moe_case(4, 8)
@@ -414,6 +463,8 @@ def test_w4a8_moe_rejects_invalid_metadata(moe_case, invalid):
         arguments[1] = arguments[1].view(torch.uint8)
     elif invalid == "scale_shape":
         arguments[3] = arguments[3][:-1]
+    elif invalid == "expert_scale":
+        arguments[6] = arguments[6][:, 0].contiguous()
     elif invalid == "ids":
         arguments[7] = arguments[7].long()
     else:

@@ -456,10 +456,17 @@ __global__ void __launch_bounds__(Config::kThreads,
 
       // Preserve the BF16 gate/up boundary in the existing shared epilogue layout.
       auto narrowed = make_tensor_like<Tout>(total);
-      const float common = common_scale[expert];
+      const float *expert_scale = common_scale + static_cast<int64_t>(expert) * n;
 #pragma unroll
-      for (int value = 0; value < size(total); ++value)
-        narrowed(value) = Tout(total(value) * common);
+      for (int value = 0; value < size(total); ++value) {
+        int column = get<0>(coordinates(value));
+        if constexpr (kPairedGateUp) {
+          // Undo the local [gate half, up half] staging of the N tile.
+          constexpr int kHalfN = kN / 2;
+          column = column % kHalfN + (column / kHalfN) * (n / 2);
+        }
+        narrowed(value) = Tout(total(value) * expert_scale[n_base + column]);
+      }
       using MathR2SCopyAtomC = std::conditional_t<kMathM == 8, Copy_Atom<SM90_U16x4_STSM_T, Tout>,
                                                   typename Config::R2SCopyAtomC>;
       auto copy_c = make_tiled_copy_C(MathR2SCopyAtomC{}, mma);
@@ -557,7 +564,7 @@ static bool launch_group_gemm_w4a8(void *output, const void *x, const float *x_s
   if (output_rows == 0) return true;
   const W4A8GemmPlan plan = group_gemm_w4a8_plan(output_rows, n, k, gate_up);
   if (plan.tile_m == 0 || source_rows <= 0 || task_map == nullptr || task_map_len <= 0 ||
-      (gate_up && row_indices == nullptr) ||
+      common_scale == nullptr || (gate_up && row_indices == nullptr) ||
       ((output_scale != nullptr) != (gate_up && plan.tile_n >= 256)))
     return false;
   const bool legacy_shape = gate_up ? (n == 1024 && k == 2048) : (n == 2048 && k == 512);

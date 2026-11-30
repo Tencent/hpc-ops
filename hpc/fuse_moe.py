@@ -24,7 +24,9 @@ def fuse_moe_w4a8(
     ``x`` is BF16 [M,H]. W13 and W2 are the prepared triples for logical
     weights [E,2I,H] and [E,H,I]. H and I are positive multiples of 256,
     and E is in [1,512]. Top-K IDs are int32 [M,K] with 1<=K<=min(16,E)
-    and values in [0,E). Their FP32 weights have the same shape.
+    and values in [0,E). Their FP32 weights have the same shape. Each
+    prepared FP32 common scale has shape [E,N], with N equal to the
+    projection's logical output width. W13 scales follow gate then up order.
 
     If supplied, the positive ``swiglu_limit`` caps the gate and clamps
     the up projection to [-limit, limit] before SiLU/multiply. IDs are

@@ -25,15 +25,18 @@ from above and clamps the up projection to `[-limit, limit]` before
 SiLU/multiply. The default `None` uses ordinary SwiGLU.
 
 Preparation accepts original E2M1 weights `[E,N,K/2]` and E8M0 group32 scales
-`[E,N,K/32]`. Strict conversion requires each expert's exponent span to be at
-most 11; it does not requantize weights. It returns packed int32
-`[E,K/64,8*N]`, relative uint8 `[E,K/32,N]`, and FP32 `[E]` common scales.
-For minimum exponent `emin`, relative exponents are `raw_exp - emin + 1`
-and common scales are `2**(emin - 122)`. Pass these scales directly to the
-native operator; no additional scale conversion is required.
-Packed tensors use a private kernel layout. Regenerate them with the matching
-`prepare_w4a8_weights` after updating the kernel; older packed scale caches are
-not interchangeable, even when their tensor shapes match.
+`[E,N,K/32]`. It returns packed int32 `[E,K/64,8*N]`, relative uint8
+`[E,K/32,N]`, and FP32 common scales `[E,N]`. Each logical output channel
+uses its own exponent window. Nonzero K32 groups more than 11 exponent steps
+below their channel maximum are requantized. Preparation raises their exponent
+to `max_exp - 11`, scales their FP4 values down by the corresponding power
+of two, and rounds to nearest with ties away from zero as in Humming 0.1.20.
+Pass `strict=True` to reject any such conversion.
+
+Pass the three prepared tensors directly to the native operator. W13 uses
+logical gate-then-up channel order for its common scales. Regenerate cached
+packed tensors, including caches with per-expert `[E]` scales, from the
+original weights and scales using the matching `prepare_w4a8_weights`.
 
 Forward inputs must be contiguous on the same CUDA device. IDs must be in
 `[0,E)`; forward does not read them back to the CPU for validation. Input and
