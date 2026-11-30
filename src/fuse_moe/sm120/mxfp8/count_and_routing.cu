@@ -20,8 +20,9 @@ namespace fuse_moe {
 
 // gate_up and down share one kTileM, so one tile count per expert serves both.
 template <int kTileM>
-static bool launch_count_and_route_mxfp8(const void *topk_ids_ptr,
-                                         void *permuted_idx_to_raw_idx_ptr, void *seqlens_ptr,
+static bool launch_count_and_route_mxfp8(const void *topk_ids_ptr, const void *topk_scale_ptr,
+                                         void *permuted_idx_to_raw_idx_ptr,
+                                         void *permuted_topk_scale_ptr, void *seqlens_ptr,
                                          void *cu_seqlens_ptr, void *tiles_ptr, int num_seq,
                                          int num_topk, int num_expert_local, int rank_ep,
                                          cudaStream_t stream) {
@@ -83,10 +84,12 @@ static bool launch_count_and_route_mxfp8(const void *topk_ids_ptr,
       throw std::runtime_error("fuse_moe_mxfp8: routing grid too large for a cooperative launch");
     }
     return cudaLaunchKernelEx(&cfg, kernel, reinterpret_cast<const int *>(topk_ids_ptr),
+                              reinterpret_cast<const float *>(topk_scale_ptr),
                               reinterpret_cast<int *>(seqlens_ptr),
                               reinterpret_cast<int *>(cu_seqlens_ptr),
                               reinterpret_cast<int *>(tiles_ptr),
-                              reinterpret_cast<int *>(permuted_idx_to_raw_idx_ptr), total_num_topk,
+                              reinterpret_cast<int *>(permuted_idx_to_raw_idx_ptr),
+                              reinterpret_cast<float *>(permuted_topk_scale_ptr), total_num_topk,
                               num_expert_local, start_expert, end_expert) == cudaSuccess;
   };
   switch (routes_per_thread) {
@@ -102,15 +105,17 @@ static bool launch_count_and_route_mxfp8(const void *topk_ids_ptr,
   }
 }
 
-bool count_and_route_mxfp8_async(const void *topk_ids_ptr, void *permuted_idx_to_raw_idx_ptr,
+bool count_and_route_mxfp8_async(const void *topk_ids_ptr, const void *topk_scale_ptr,
+                                 void *permuted_idx_to_raw_idx_ptr, void *permuted_topk_scale_ptr,
                                  void *seqlens_ptr, void *cu_seqlens_ptr, void *tiles_ptr,
                                  int num_seq, int num_topk, int num_expert_local, int rank_ep,
                                  int tile_m, cudaStream_t stream) {
   bool launched = false;
   dispatch_tile_m(tile_m, [&](auto kTileM) {
     launched = launch_count_and_route_mxfp8<decltype(kTileM)::value>(
-        topk_ids_ptr, permuted_idx_to_raw_idx_ptr, seqlens_ptr, cu_seqlens_ptr, tiles_ptr, num_seq,
-        num_topk, num_expert_local, rank_ep, stream);
+        topk_ids_ptr, topk_scale_ptr, permuted_idx_to_raw_idx_ptr, permuted_topk_scale_ptr,
+        seqlens_ptr, cu_seqlens_ptr, tiles_ptr, num_seq, num_topk, num_expert_local, rank_ep,
+        stream);
   });
   return launched;
 }
