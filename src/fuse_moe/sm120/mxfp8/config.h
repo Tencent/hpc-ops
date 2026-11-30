@@ -201,8 +201,8 @@ CUTE_DEVICE void dispatch_num_valid_m(int n, F &&f) {
 
 // Group-aware persistent tile scheduling. Called by all 32 lanes of a warp.
 __device__ __forceinline__ void get_next_tile_horizon(const int *tiles_ptr, int iblock,
-                                                      int num_group, int &igroup, int &itile_n,
-                                                      int &itile_m, int &itile_mg, int &sum_tile_m,
+                                                      int num_group, int &igroup, int &itile_m,
+                                                      int &itile_n, int &sum_tile_m, int &itile_mg,
                                                       cutlass::FastDivmod flat_divider) {
   int ilane = threadIdx.x % 32;
 

@@ -180,8 +180,8 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
     int sum_tile_m = 0;
 
     while (true) {
-      get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_n, itile_m, itile_mg,
-                            sum_tile_m, tile_n_divider);
+      get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_m, itile_n, sum_tile_m,
+                            itile_mg, tile_n_divider);
       int seqlen = igroup >= 0 ? seqlens_ptr[igroup] : 0;
       int cu_seqlen = igroup >= 0 ? cu_seqlens_ptr[igroup] : 0;
       int2 rows[kTileM / 32];
@@ -308,6 +308,16 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
     auto tIC = thr_mma.partition_C(make_identity_tensor(Shape<Int<kTileM>, Int<kTileN>>{}));
     CUTE_STATIC_ASSERT_V(size(acc) == Int<kTileM * kTileN / (kNumMmaWarps * 32)>{});
 
+    // scales as (MN, K, stage, tile in block), one UE8M0 broadcast over each atom's 32 K
+    auto sSFAmk = make_tensor(make_smem_ptr(shm_sfa), SLayoutSFAMK{});
+    auto sSFBmk = make_tensor(make_smem_ptr(shm_sfb), SLayoutSFBMK{});
+    TiledSF tiled_sf;
+    auto thr_sf = tiled_sf.get_slice(idx);
+    auto tCsSFA = thr_sf.partition_A(sSFAmk);  // (K32, MMA_M, MMA_K, stage, tile)
+    auto tCsSFB = thr_sf.partition_B(sSFBmk);  // (K32, MMA_N, MMA_K, stage)
+    auto tCrSFA = make_fragment_like(tCsSFA(_, _, _, 0, 0));
+    auto tCrSFB = make_fragment_like(tCsSFB(_, _, _, 0));
+
     TiledCopyA tiled_copy_a;
     TiledCopyB tiled_copy_b;
     auto thr_copy_a = tiled_copy_a.get_slice(idx);
@@ -324,16 +334,6 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
     int ilane = idx % 32;
     int warp_m = idx / 32 / 4;
     int warp_n = idx / 32 % 4;
-    // Scales as (MN, K, stage, tile in block), one UE8M0 broadcast over each atom's 32 K,
-    // partitioned by TiledSF the same way A/B are partitioned by TiledMma.
-    auto sSFAmk = make_tensor(make_smem_ptr(shm_sfa), SLayoutSFAMK{});
-    auto sSFBmk = make_tensor(make_smem_ptr(shm_sfb), SLayoutSFBMK{});
-    TiledSF tiled_sf;
-    auto thr_sf = tiled_sf.get_slice(idx);
-    auto tCsSFA = thr_sf.partition_A(sSFAmk);  // (K32, MMA_M, MMA_K, stage, tile)
-    auto tCsSFB = thr_sf.partition_B(sSFBmk);  // (K32, MMA_N, MMA_K, stage)
-    auto tCrSFA = make_fragment_like(tCsSFA(_, _, _, 0, 0));
-    auto tCrSFB = make_fragment_like(tCsSFB(_, _, _, 0));
 
     int istage_task = 0;
     int phase_task = 0;
@@ -351,6 +351,8 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
       const int2 *rows = task_rows_shm[istage_task];
       clear(acc);
 
+      int isf_tile = itile_mg % kTilePerSFBlock;
+
       // Skip this warp's 16-row blocks past the valid rows.
       int num_valid_m = (seqlen - itile_m * kTileM - warp_m * 16 + 31) / 32;
       dispatch_num_valid_m<kNumM>(num_valid_m, [&](auto valid_m) {
@@ -359,7 +361,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
           wait_barrier(shmab_readable[ismem_read], phase_shmab);
 
           // cp sfa/sfb from smem to reg, one u32 per MMA block
-          cute::copy(recast<uint32_t>(tCsSFA(0, _, _, ismem_read, itile_mg % kTilePerSFBlock)),
+          cute::copy(recast<uint32_t>(tCsSFA(0, _, _, ismem_read, isf_tile)),
                      recast<uint32_t>(tCrSFA(0, _, _)));
           cute::copy(recast<uint32_t>(tCsSFB(0, _, _, ismem_read)),
                      recast<uint32_t>(tCrSFB(0, _, _)));

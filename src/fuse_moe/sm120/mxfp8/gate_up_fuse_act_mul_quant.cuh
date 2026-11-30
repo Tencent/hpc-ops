@@ -168,8 +168,8 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
 
     while (true) {
       iblock += gridDim.x;
-      get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_n, itile_m, itile_mg,
-                            sum_tile_m, tile_n_divider);
+      get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_m, itile_n, sum_tile_m,
+                            itile_mg, tile_n_divider);
 
       wait_barrier(task_writable[istage_task], phase_task);
       if (elected) {
@@ -205,8 +205,8 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
     int itile_n = 0;
     int itile_mg = 0;
     int sum_tile_m = 0;
-    get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_n, itile_m, itile_mg,
-                          sum_tile_m, tile_n_divider);
+    get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_m, itile_n, sum_tile_m,
+                          itile_mg, tile_n_divider);
 
     while (igroup >= 0) {
       int seqlen = seqlens_ptr[igroup];
@@ -296,8 +296,8 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
     int itile_n = 0;
     int itile_mg = 0;
     int sum_tile_m = 0;
-    get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_n, itile_m, itile_mg,
-                          sum_tile_m, tile_n_divider);
+    get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_m, itile_n, sum_tile_m,
+                          itile_mg, tile_n_divider);
 
     while (igroup >= 0) {
       int seqlen = seqlens_ptr[igroup];
@@ -368,6 +368,16 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
     auto tIC = thr_mma.partition_C(make_identity_tensor(Shape<Int<kTileM>, Int<kTileN>>{}));
     CUTE_STATIC_ASSERT_V(size(acc) == Int<kTileM * kTileN / (kNumMmaWarps * 32)>{});
 
+    // scales as (MN, K, stage), one UE8M0 broadcast over each atom's 32 K
+    auto sSFAmk = make_tensor(make_smem_ptr(shm_sfa), SLayoutSFAMK{});
+    auto sSFBmk = make_tensor(make_smem_ptr(shm_sfb), SLayoutSFBMK{});
+    TiledSF tiled_sf;
+    auto thr_sf = tiled_sf.get_slice(idx);
+    auto tCsSFA = thr_sf.partition_A(sSFAmk);  // (K32, MMA_M, MMA_K, stage)
+    auto tCsSFB = thr_sf.partition_B(sSFBmk);  // (K32, MMA_N, MMA_K, stage)
+    auto tCrSFA = make_fragment_like(tCsSFA(_, _, _, 0));
+    auto tCrSFB = make_fragment_like(tCsSFB(_, _, _, 0));
+
     TiledCopyA tiled_copy_a;
     TiledCopyB tiled_copy_b;
     auto thr_copy_a = tiled_copy_a.get_slice(idx);
@@ -381,17 +391,6 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
     constexpr int kNumM = size<1>(decltype(tCrA){});
     constexpr int kNumN = size<1>(decltype(tCrB){});
     int warp_m = idx / 32 / 4;
-
-    // Scales as (MN, K, stage), one UE8M0 broadcast over each atom's 32 K, partitioned by
-    // TiledSF the same way A/B are partitioned by TiledMma.
-    auto sSFAmk = make_tensor(make_smem_ptr(shm_sfa), SLayoutSFAMK{});
-    auto sSFBmk = make_tensor(make_smem_ptr(shm_sfb), SLayoutSFBMK{});
-    TiledSF tiled_sf;
-    auto thr_sf = tiled_sf.get_slice(idx);
-    auto tCsSFA = thr_sf.partition_A(sSFAmk);  // (K32, MMA_M, MMA_K, stage)
-    auto tCsSFB = thr_sf.partition_B(sSFBmk);  // (K32, MMA_N, MMA_K, stage)
-    auto tCrSFA = make_fragment_like(tCsSFA(_, _, _, 0));
-    auto tCrSFB = make_fragment_like(tCsSFB(_, _, _, 0));
 
     // y's scales, (row, scale col) in layout_128x4: row r's c-th scale sits in block
     // (r / 128, c / 4) at (r % 32) * 16 + (r % 128 / 32) * 4 + c % 4. y carries n / 2 / 32 per row.
@@ -412,8 +411,8 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
     int itile_n = 0;
     int itile_mg = 0;
     int sum_tile_m = 0;
-    get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_n, itile_m, itile_mg,
-                          sum_tile_m, tile_n_divider);
+    get_next_tile_horizon(tiles_ptr, iblock, num_group, igroup, itile_m, itile_n, sum_tile_m,
+                          itile_mg, tile_n_divider);
 
     while (igroup >= 0) {
       clear(acc);

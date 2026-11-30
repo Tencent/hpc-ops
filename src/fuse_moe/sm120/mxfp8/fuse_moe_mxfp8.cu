@@ -17,8 +17,7 @@ bool fuse_moe_mxfp8_async(void *output_ptr, const void *x_ptr, const void *x_sca
                           int num_seq, int hidden_size, int intermediate_size, int num_topk,
                           int num_expert_local, int rank_ep, int max_tiles, int tile_m, float limit,
                           bool is_fp4, bool stream_weights, cudaStream_t stream) {
-  // 1. Route tokens; gate_up and down share tile_m, so they share the
-  //    per-expert tile counts.
+  // 1. Route tokens; gate_up and down share tile_m, so they share the per-expert tile counts.
   if (!count_and_route_mxfp8_async(topk_ids_ptr, topk_scale_ptr, permuted_idx_to_raw_idx_ptr,
                                    permuted_topk_scale_ptr, seqlens_ptr, cu_seqlens_ptr, tiles_ptr,
                                    num_seq, num_topk, num_expert_local, rank_ep, tile_m, stream)) {
