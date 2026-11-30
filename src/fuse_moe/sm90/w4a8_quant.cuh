@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#include "cutlass/fast_math.h"
 #include "src/utils/utils.cuh"
 
 namespace hpc {
@@ -31,13 +32,31 @@ __device__ __forceinline__ void quantize_w4a8_group(vec_t<float, 4> values, __nv
   if (threadIdx.x % 32 == 0) *scale_output = scale;
 }
 
+__device__ __forceinline__ void apply_swiglu_bf16(vec_t<float, 4> &gate, vec_t<float, 4> up,
+                                                  float swiglu_limit) {
+  if (swiglu_limit > 0.0f) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      gate[i] = gate[i] > swiglu_limit ? swiglu_limit : gate[i];
+      up[i] = up[i] > swiglu_limit ? swiglu_limit : up[i];
+      up[i] = up[i] < -swiglu_limit ? -swiglu_limit : up[i];
+    }
+  }
+  // Keep the BF16 product boundary before dynamic quantization.
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    gate[i] = __bfloat162float(__float2bfloat16_rn(silu(gate[i]) * up[i]));
+  }
+}
+
 // Paired C stores BF16 gate then up, each TileN/2 columns wide.
 // The caller completes R2S and a CTA barrier first, and retains a CTA barrier
 // after this helper before persistent-task reuse. There are exactly 8 warps.
 template <int kTaskM, int kTileN, class SharedC>
 __device__ __forceinline__ void quantize_paired_gateup(const SharedC &c, __nv_fp8_e4m3 *middle,
                                                        float *middle_scale, int row_base,
-                                                       int valid_rows, int tile_n) {
+                                                       int valid_rows, int tile_n,
+                                                       int intermediate_size, float swiglu_limit) {
   static_assert((kTaskM == 8 || kTaskM == 16 || kTaskM == 40) && (kTileN == 256 || kTileN == 512));
   constexpr int kHalfN = kTileN / 2;
   constexpr int kGroupsPerTile = kTileN / 256;
@@ -52,71 +71,70 @@ __device__ __forceinline__ void quantize_paired_gateup(const SharedC &c, __nv_fp
     if (local_row < valid_rows) {
       auto values = to<float>(load<__nv_bfloat162, 2>(&c(column, local_row)));
       const auto up = to<float>(load<__nv_bfloat162, 2>(&c(column + kHalfN, local_row)));
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        values[i] = __bfloat162float(__float2bfloat16_rn(silu(values[i]) * up[i]));
-      }
+      apply_swiglu_bf16(values, up, swiglu_limit);
       const int64_t row = static_cast<int64_t>(row_base) + local_row;
-      quantize_w4a8_group(values, middle + row * 512 + tile_n * kHalfN + column,
-                          middle_scale + row * 4 + tile_n * kGroupsPerTile + group128);
+      quantize_w4a8_group(
+          values, middle + row * intermediate_size + tile_n * kHalfN + column,
+          middle_scale + row * (intermediate_size / 128) + tile_n * kGroupsPerTile + group128);
     }
   }
 }
 
 // One warp quantizes one contiguous group of 128 values. The scale layout is
-// row-major [rows,kWidth/128], matching the native W4A8 GEMM's input contract.
-template <int kWidth, bool kActivate, bool kReset = false>
+// row-major [rows,width/128], matching the native W4A8 GEMM's input contract.
+template <bool kActivate, bool kReset = false>
 __global__ void w4a8_quant_kernel(const __nv_bfloat16 *input, __nv_fp8_e4m3 *output, float *scales,
-                                  int rows, int *reset_seqlens = nullptr) {
+                                  int width, int groups, cutlass::FastDivmod groups_per_row,
+                                  int *reset_seqlens, int num_experts, float swiglu_limit) {
   if constexpr (kReset) {
     // Complete native MoE counter reset even for warps past the quantization tail.
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < 256; i += gridDim.x * blockDim.x)
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < num_experts;
+         i += gridDim.x * blockDim.x) {
       reset_seqlens[i] = 0;
-  }
-  const int lane = threadIdx.x % 32;
-  constexpr int groups_per_row = kWidth / 128;
-  const int64_t group = static_cast<int64_t>(blockIdx.x) * 4 + threadIdx.x / 32;
-  if (group >= static_cast<int64_t>(rows) * groups_per_row) return;
-
-  const int64_t row = group / groups_per_row;
-  const int col = static_cast<int>(group % groups_per_row) * 128 + lane * 4;
-  const auto *source = input + row * kWidth * (kActivate ? 2 : 1) + col;
-  auto values = to<float>(load<__nv_bfloat162, 2>(source));
-  if constexpr (kActivate) {
-    const auto up = to<float>(load<__nv_bfloat162, 2>(source + kWidth));
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      // Preserve Humming's BF16 activation boundary before the second dynamic
-      // quantization, even though activation and quantization share one kernel.
-      values[i] = __bfloat162float(__float2bfloat16_rn(silu(values[i]) * up[i]));
     }
   }
+  const int lane = threadIdx.x % 32;
+  const int group = blockIdx.x * 4 + threadIdx.x / 32;
+  if (group >= groups) return;
 
-  quantize_w4a8_group(values, output + row * kWidth + col, scales + group);
+  int row, column_group;
+  groups_per_row(row, column_group, group);
+  const int column = column_group * 128 + lane * 4;
+  const int64_t row_offset = static_cast<int64_t>(row) * width;
+  const auto *source = input + row_offset * (kActivate ? 2 : 1) + column;
+  auto values = to<float>(load<__nv_bfloat162, 2>(source));
+  if constexpr (kActivate) {
+    const auto up = to<float>(load<__nv_bfloat162, 2>(source + width));
+    apply_swiglu_bf16(values, up, swiglu_limit);
+  }
+
+  quantize_w4a8_group(values, output + row_offset + column, scales + group);
 }
 
 }  // namespace w4a8_kernels
 
-// Buffers are contiguous and naturally aligned. For activation, input has
-// shape [rows,2*kWidth]; the two private MoE widths are known at compile time.
-template <int kWidth, bool kActivate>
-inline void w4a8_quantize_async(const void *input, void *output, float *scales, int rows,
-                                cudaStream_t stream, int *reset_seqlens = nullptr) {
-  static_assert(kWidth > 0 && kWidth % 128 == 0);
+// The entry point validates that width is a positive multiple of 128 and that
+// rows * width fits in int32. For activation, input has shape [rows,2*width].
+template <bool kActivate>
+inline void w4a8_quantize_async(const void *input, void *output, float *scales, int rows, int width,
+                                cudaStream_t stream, int *reset_seqlens = nullptr,
+                                int num_experts = 0, float swiglu_limit = 0.0f) {
   if (rows == 0) return;
-  const int64_t groups = static_cast<int64_t>(rows) * (kWidth / 128);
+  const int groups = rows * (width / 128);
   const dim3 grid(static_cast<unsigned int>((groups + 3) / 4));
+  const cutlass::FastDivmod groups_per_row(width / 128);
   const auto *source = static_cast<const __nv_bfloat16 *>(input);
   auto *destination = static_cast<__nv_fp8_e4m3 *>(output);
   if constexpr (kActivate) {
-    w4a8_kernels::w4a8_quant_kernel<kWidth, true>
-        <<<grid, 128, 0, stream>>>(source, destination, scales, rows);
+    w4a8_kernels::w4a8_quant_kernel<true><<<grid, 128, 0, stream>>>(
+        source, destination, scales, width, groups, groups_per_row, nullptr, 0, swiglu_limit);
   } else if (reset_seqlens != nullptr) {
-    w4a8_kernels::w4a8_quant_kernel<kWidth, false, true>
-        <<<grid, 128, 0, stream>>>(source, destination, scales, rows, reset_seqlens);
+    w4a8_kernels::w4a8_quant_kernel<false, true>
+        <<<grid, 128, 0, stream>>>(source, destination, scales, width, groups, groups_per_row,
+                                   reset_seqlens, num_experts, 0.0f);
   } else {
-    w4a8_kernels::w4a8_quant_kernel<kWidth, false>
-        <<<grid, 128, 0, stream>>>(source, destination, scales, rows);
+    w4a8_kernels::w4a8_quant_kernel<false><<<grid, 128, 0, stream>>>(
+        source, destination, scales, width, groups, groups_per_row, nullptr, 0, 0.0f);
   }
 }
 

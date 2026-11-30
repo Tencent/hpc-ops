@@ -9,6 +9,7 @@
 #include "src/fuse_moe/sm90/w4a8_quant.cuh"
 #include "src/group_gemm/group_gemm_w4a8.h"
 #include "src/group_gemm/sm90/cp_async/common.cuh"
+#include "src/group_gemm/sm90/cp_async/w4a8_config.h"
 #include "src/group_gemm/sm90/cp_async/w4a8_operand.cuh"
 #include "src/utils/tma.cuh"
 #include "src/utils/utils.h"
@@ -16,6 +17,39 @@
 namespace hpc {
 namespace group_gemm_cp_async {
 namespace kernels {
+
+constexpr int kHy4DownWidth = 1536;
+constexpr int kHy4DownScaleGroups = kHy4DownWidth / 128;
+
+struct W13BulkWeights {};
+constexpr int kW13BulkK = 1536;
+
+template <class Config>
+__device__ __forceinline__ void issue_w13_bulk_weights(
+    uint8_t *shared_weight, uint8_t *shared_relative, const int32_t *weight,
+    const uint8_t *relative, int expert, int n_base, int tile, int n, int k, uint64_t *ready) {
+  using Barrier = cutlass::arch::ClusterTransactionBarrier;
+  constexpr int kHalfPlaneBytes = Config::kPackedStageBytes / 4;
+  constexpr int kHalfRelativeBytes = Config::kRelativeStageBytes / 2;
+  static_assert(kHalfPlaneBytes % 16 == 0 && kHalfRelativeBytes % 16 == 0);
+  Barrier::arrive_and_expect_tx(ready, Config::kPackedStageBytes + Config::kRelativeStageBytes);
+
+  // Preserve shared [K64 plane][gate/up half][N64 panel][lane] byte order.
+  const int64_t packed_row = static_cast<int64_t>(expert) * (k / 64) + tile * 2;
+  const auto *packed = weight + (packed_row * n + n_base) * 8;
+#pragma unroll
+  for (int plane = 0; plane < 2; ++plane) {
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      cp_async_g2s(shared_weight + (plane * 2 + half) * kHalfPlaneBytes,
+                   packed + (plane * n + half * (n / 2)) * 8, kHalfPlaneBytes, ready);
+    }
+  }
+  const int64_t relative_row = static_cast<int64_t>(expert) * (k / 128) + tile;
+  const auto *scales = relative + (relative_row * n + n_base) * 4;
+  cp_async_g2s(shared_relative, scales, kHalfRelativeBytes, ready);
+  cp_async_g2s(shared_relative + kHalfRelativeBytes, scales + n * 2, kHalfRelativeBytes, ready);
+}
 
 // This is the existing hpc scatter-copy geometry, with source rows cached once
 // per output tile and one co-staged FP32 g128 scale for each activation row.
@@ -59,7 +93,7 @@ __device__ __forceinline__ void issue_w4a8_activation(ActivationCopy &destinatio
   }
 }
 
-template <class Config, bool kGather, class TmaA, class TmaAS>
+template <class Config, bool kGather, bool kLegacyShape, class TmaA, class TmaAS>
 __global__ void __launch_bounds__(Config::kThreads,
                                   kGather &&Config::kTileM == 8 && Config::kTileN == 256 ? 3 : 2)
     group_gemm_w4a8_kernel(void *__restrict__ output, const void *__restrict__ input,
@@ -68,7 +102,8 @@ __global__ void __launch_bounds__(Config::kThreads,
                            const float *__restrict__ common_scale,
                            const int *__restrict__ row_indices, const int *__restrict__ seqlens,
                            const int *__restrict__ cu_seqlens, const int4 *__restrict__ task_map,
-                           int task_map_len, int source_rows, float *__restrict__ output_scale,
+                           int task_map_len, int source_rows, int problem_n, int problem_k,
+                           float *__restrict__ output_scale, float swiglu_limit,
                            const __grid_constant__ TmaA tma_a,
                            const __grid_constant__ TmaAS tma_as) {
   using namespace cute;  // NOLINT
@@ -83,12 +118,19 @@ __global__ void __launch_bounds__(Config::kThreads,
   constexpr bool kPrefetchWeight = !kGather && kM == 8;
   constexpr bool kPairedGateUp = kGather && kN >= 256;
   static_assert(!kPairedGateUp || ((kN == 256 || kN == 512) && Config::kThreads == 256));
-  constexpr int n = kGather ? 1024 : 2048;
-  constexpr int k = kGather ? 2048 : 512;
-  constexpr bool kTmaInput = !std::is_same_v<TmaA, decltype(nullptr)>;
+  constexpr bool kTmaWeight = std::is_same_v<TmaA, W13BulkWeights>;
+  constexpr bool kTmaInput = !kTmaWeight && !std::is_same_v<TmaA, decltype(nullptr)>;
+  constexpr bool kTmaRing = kTmaInput && !kLegacyShape;
+  const int n = kLegacyShape ? (kGather ? 1024 : 2048) : kTmaRing ? kHy4DownWidth : problem_n;
+  const int k = kLegacyShape ? (kGather ? 2048 : 512) : kTmaRing ? kHy4DownWidth : problem_k;
   static_assert(kStages >= 2);
-  static_assert(!kTmaInput || (!kGather && kM == 40 && kN == 256 && kStages == k / kK));
+  static_assert(!kTmaInput || (!kGather && kM == 40 && kN == 256 && kStages == 512 / kK));
   static_assert(!kTmaInput || Config::shm_y <= 2 * Config::kPackedStageBytes);
+  static_assert(!kTmaWeight || (kPairedGateUp && !kLegacyShape && kM == 40 && kN == 256 &&
+                                kK == 128 && kStages == 5));
+  static_assert(!kTmaWeight || Config::shm_y <= cosize(SmemA{}));
+  static_assert(!kTmaWeight || (Config::kShmSize + kM * sizeof(int)) % alignof(uint64_t) == 0);
+  static_assert(!kTmaRing || kHy4DownScaleGroups % kStages == 0);
 
   extern __shared__ __align__(128) uint8_t memory[];
   auto *shared_a = reinterpret_cast<Tin *>(memory);
@@ -96,7 +138,10 @@ __global__ void __launch_bounds__(Config::kThreads,
   auto *shared_relative = shared_w + kStages * Config::kPackedStageBytes;
   auto *shared_scales =
       reinterpret_cast<float *>(shared_relative + kStages * Config::kRelativeStageBytes);
-  auto *shared_sources = reinterpret_cast<int *>(memory + Config::kShmSize);
+  // Hy4 keeps all g128 activation scales resident while A and W rotate.
+  constexpr int kExtraScaleBytes =
+      kTmaRing ? (kHy4DownScaleGroups - kStages) * kM * sizeof(float) : 0;
+  auto *shared_sources = reinterpret_cast<int *>(memory + Config::kShmSize + kExtraScaleBytes);
   auto a = make_tensor(make_smem_ptr(shared_a), SmemA{});
   // Keep the first two stages free to receive the next task while C is written.
   auto *c_storage = kTmaInput ? shared_w + 2 * Config::kPackedStageBytes : memory;
@@ -105,38 +150,39 @@ __global__ void __launch_bounds__(Config::kThreads,
   auto a_destination = copy_a.get_slice(threadIdx.x % 128).partition_D(a);
 
   int block = blockIdx.x;
-  constexpr int num_k = k / kK;
+  const int num_k = k / kK;
   [[maybe_unused]] int phase = 0;
-  auto *ready = reinterpret_cast<uint64_t *>(shared_sources);
+  // Indexed A still uses row scratch. Append independent packed-B barriers.
+  auto *ready = reinterpret_cast<uint64_t *>(kTmaWeight ? shared_sources + kM : shared_sources);
   using Barrier = cutlass::arch::ClusterTransactionBarrier;
   constexpr auto cache_hint = static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_NORMAL);
   [[maybe_unused]] auto load_tma_stages = [&](int task_id, int begin, int end) {
-    if constexpr (kTmaInput) {
+    if constexpr (kTmaInput && !kTmaRing) {
       if (threadIdx.x != 0 || task_id >= task_map_len) return;
       const int4 task = task_map[task_id];
       if (task.x < 0) return;
       const int row = cu_seqlens[task.x] + task.y * kM;
       const int col = task.z * kN;
       constexpr int kABytes = kM * kK * sizeof(Tin);
-      constexpr int kASBytes = kM * num_k * sizeof(float);
+      constexpr int kASBytes = kM * kStages * sizeof(float);
       constexpr int kPlaneBytes = Config::kPackedStageBytes / 2;
       static_assert(cosize(SmemA{}) == kABytes * kStages);
       static_assert(kStages * sizeof(uint64_t) <= kM * sizeof(int));
       for (int stage = begin; stage < end; ++stage) {
         auto *barrier = ready + stage;
-        Barrier::arrive_and_expect_tx(
-            barrier, kABytes + Config::kPackedStageBytes + Config::kRelativeStageBytes +
-                         (stage == 0 ? kASBytes : 0));
+        Barrier::arrive_and_expect_tx(barrier, kABytes + Config::kPackedStageBytes +
+                                                   Config::kRelativeStageBytes +
+                                                   (stage == 0 ? kASBytes : 0));
         // TMA zero-fills past the physical tensor bounds. The epilogue drops
         // expert padding, including in-bounds rows copied from the next expert.
-        auto a_coords = tma_a.get_tma_tensor(make_shape(source_rows, Int<k>{}));
+        auto a_coords = tma_a.get_tma_tensor(make_shape(source_rows, Int<512>{}));
         cute::apply(a_coords(row, stage * kK), [&](auto... coords) {
           SM90_TMA_LOAD::copy(tma_a.get_tma_descriptor(), barrier, cache_hint,
                               shared_a + stage * kABytes / sizeof(Tin), coords...);
         });
         if (stage == 0)
-          SM90_TMA_LOAD_1D::copy(tma_as.get_tma_descriptor(), barrier, cache_hint,
-                                 shared_scales, row * num_k);
+          SM90_TMA_LOAD_1D::copy(tma_as.get_tma_descriptor(), barrier, cache_hint, shared_scales,
+                                 row * num_k);
         const auto *weight_plane =
             weight + (static_cast<int64_t>(task.x) * (k / 64) + stage * 2) * n * 8 + col * 8;
         auto *packed = shared_w + stage * Config::kPackedStageBytes;
@@ -149,13 +195,73 @@ __global__ void __launch_bounds__(Config::kThreads,
       }
     }
   };
-  if constexpr (kTmaInput) {
+  [[maybe_unused]] auto load_tma_ring_tiles = [&](int expert, int row, int col, int begin,
+                                                  int end) {
+    if constexpr (kTmaRing) {
+      constexpr int kABytes = kM * kK * sizeof(Tin);
+      constexpr int kScaleValues = kM * kHy4DownScaleGroups;
+      constexpr int kPlaneBytes = Config::kPackedStageBytes / 2;
+      // The tensor-map copies target 128-byte-aligned shared addresses.
+      static_assert(cosize(SmemA{}) == kABytes * kStages);
+      static_assert(kStages * sizeof(uint64_t) <= kM * sizeof(int));
+      static_assert(kABytes % 128 == 0 && kPlaneBytes % 128 == 0 &&
+                    Config::kRelativeStageBytes % 128 == 0);
+      static_assert(
+          (cosize(SmemA{}) + kStages * (Config::kPackedStageBytes + Config::kRelativeStageBytes)) %
+              128 ==
+          0);
+      static_assert(kHy4DownScaleGroups <= 256 && kM <= 256 &&
+                    kHy4DownScaleGroups * sizeof(float) % 16 == 0);
+      auto a_coords = tma_a.get_tma_tensor(make_shape(source_rows, Int<kHy4DownWidth>{}));
+      for (int tile = begin; tile < end; ++tile) {
+        const int stage = tile % kStages;
+        auto *barrier = ready + stage;
+        Barrier::arrive_and_expect_tx(barrier, kABytes + Config::kPackedStageBytes +
+                                                   Config::kRelativeStageBytes +
+                                                   (tile == 0 ? kScaleValues * sizeof(float) : 0));
+        cute::apply(a_coords(row, tile * kK), [&](auto... coords) {
+          SM90_TMA_LOAD::copy(tma_a.get_tma_descriptor(), barrier, cache_hint,
+                              shared_a + stage * kABytes / sizeof(Tin), coords...);
+        });
+        if (tile == 0) {
+          auto as_coords =
+              tma_as.get_tma_tensor(make_shape(Int<kHy4DownScaleGroups>{}, source_rows));
+          cute::apply(as_coords(0, row), [&](auto... coords) {
+            static_assert(sizeof...(coords) == 2);
+            SM90_TMA_LOAD::copy(tma_as.get_tma_descriptor(), barrier, cache_hint, shared_scales,
+                                coords...);
+          });
+        }
+        const auto *weight_plane =
+            weight + (static_cast<int64_t>(expert) * (k / 64) + tile * 2) * n * 8 + col * 8;
+        auto *packed = shared_w + stage * Config::kPackedStageBytes;
+        cp_async_g2s(packed, weight_plane, kPlaneBytes, barrier);
+        cp_async_g2s(packed + kPlaneBytes, weight_plane + n * 8, kPlaneBytes, barrier);
+        const auto *weight_scale =
+            relative + ((static_cast<int64_t>(expert) * num_k + tile) * n + col) * 4;
+        cp_async_g2s(shared_relative + stage * Config::kRelativeStageBytes, weight_scale,
+                     Config::kRelativeStageBytes, barrier);
+      }
+    }
+  };
+  [[maybe_unused]] auto prefetch_tma_ring_task = [&](int task_id, int begin, int end) {
+    if constexpr (kTmaRing) {
+      if (threadIdx.x != 0 || task_id >= task_map_len) return;
+      const int4 task = task_map[task_id];
+      if (task.x < 0) return;
+      load_tma_ring_tiles(task.x, cu_seqlens[task.x] + task.y * kM, task.z * kN, begin, end);
+    }
+  };
+  if constexpr (kTmaInput || kTmaWeight) {
     if (threadIdx.x < kStages) {
       Barrier::init(ready + threadIdx.x, 1);
       cutlass::arch::fence_view_async_shared();
     }
     __syncthreads();
-    load_tma_stages(block, 0, kStages);
+    if constexpr (kTmaRing)
+      prefetch_tma_ring_task(block, 0, kStages);
+    else if constexpr (kTmaInput)
+      load_tma_stages(block, 0, kStages);
   }
   while (true) {
     if (block >= task_map_len) break;
@@ -228,10 +334,19 @@ __global__ void __launch_bounds__(Config::kThreads,
                                           static_cast<const uint8_t *>(input), input_scale,
                                           activation_sources, scale_source, tile * kK, k, stage);
           }
-          w4a8_detail::issue_weight_stage<Config, kPairedGateUp>(
-              shared_w + stage * Config::kPackedStageBytes,
-              shared_relative + stage * Config::kRelativeStageBytes, weight, relative, expert,
-              n_base, tile * kK, n, k, threadIdx.x);
+          if constexpr (kTmaWeight) {
+            if (threadIdx.x == 0) {
+              issue_w13_bulk_weights<Config>(shared_w + stage * Config::kPackedStageBytes,
+                                             shared_relative + stage * Config::kRelativeStageBytes,
+                                             weight, relative, expert, n_base, tile, n, k,
+                                             ready + stage);
+            }
+          } else {
+            w4a8_detail::issue_weight_stage<Config, kPairedGateUp>(
+                shared_w + stage * Config::kPackedStageBytes,
+                shared_relative + stage * Config::kRelativeStageBytes, weight, relative, expert,
+                n_base, tile * kK, n, k, threadIdx.x);
+          }
         }
         // Empty commits keep the same group count in the final pipeline drain.
         cp_async_fence();
@@ -247,8 +362,8 @@ __global__ void __launch_bounds__(Config::kThreads,
 #pragma unroll
         for (int value = 0; value < size<0>(total); ++value) {
           const int row = get<1>(coordinates(value, panel, Int<0>{}));
-          total(value, panel, Int<0>{}) += partial(value, Int<0>{}, Int<0>{}) *
-                                           scale[row * (kTmaInput ? num_k : 1)];
+          total(value, panel, Int<0>{}) +=
+              partial(value, Int<0>{}, Int<0>{}) * scale[row * (kTmaInput ? num_k : 1)];
         }
       };
 
@@ -265,6 +380,17 @@ __global__ void __launch_bounds__(Config::kThreads,
           Barrier::wait(ready + stage, phase);
         } else if constexpr (kM == 40) {
           cp_async_wait<kStages - 2>();
+          if constexpr (kTmaWeight) {
+            constexpr int kWeightTiles = kW13BulkK / kK;
+            // Each task uses slots 0 and 1 three times and slots 2–4 twice.
+            // Wait on the parity of this slot's current transaction.
+            const int prior_task_phase =
+                ((kWeightTiles / kStages + (stage < kWeightTiles % kStages)) & 1) * phase;
+            Barrier::wait(ready + stage, (tile / kStages + prior_task_phase) & 1);
+            // The prefetch below reuses the preceding slot. Publish generic
+            // shared-memory reads before a bulk write from the async proxy.
+            cutlass::arch::fence_view_async_shared();
+          }
           __syncthreads();
         }
         const uint8_t *packed = shared_w + stage * Config::kPackedStageBytes;
@@ -291,8 +417,7 @@ __global__ void __launch_bounds__(Config::kThreads,
           gemm(mma, decoded_weight(_, _, Int<2>{}), a_fragment(_, _, Int<2>{}), partial);
           gemm(mma, decoded_weight(_, _, Int<3>{}), a_fragment(_, _, Int<3>{}), partial);
           warpgroup_commit_batch();
-          if constexpr (!kTmaInput &&
-                        decltype(panel)::value + 1 == Config::kPanelsPerWarpGroup) {
+          if constexpr (!kTmaInput && decltype(panel)::value + 1 == Config::kPanelsPerWarpGroup) {
             if constexpr (kM == 40) {
               prefetch(tile + kStages - 1, stage == 0 ? kStages - 1 : stage - 1);
             } else if (tile + 1 < num_k) {
@@ -303,8 +428,18 @@ __global__ void __launch_bounds__(Config::kThreads,
           warpgroup_wait<0>();
           warpgroup_fence_operand(decoded_weight);
           warpgroup_fence_operand(partial);
-          promote(panel, stage);
+          promote(panel, kTmaRing ? tile : stage);
         });
+        if constexpr (kTmaRing) {
+          if (tile + kStages < num_k) {
+            // All warpgroups consumed the stage, including shared weight and activation reads.
+            cutlass::arch::fence_view_async_shared();
+            __syncthreads();
+            if (threadIdx.x == 0)
+              load_tma_ring_tiles(expert, row_base, n_base, tile + kStages, tile + kStages + 1);
+          }
+          phase ^= stage == kStages - 1;
+        }
         if constexpr (!kTmaInput && kM != 40) {
           if (tile + 1 < num_k) {
             __syncthreads();
@@ -333,11 +468,14 @@ __global__ void __launch_bounds__(Config::kThreads,
       auto shared_c = thread_copy_c.partition_D(math_c);
       cute::copy(copy_c, register_c, shared_c);
       __syncthreads();
-      if constexpr (kTmaInput) load_tma_stages(block, 0, 2);
+      if constexpr (kTmaRing)
+        prefetch_tma_ring_task(block, 0, 2);
+      else if constexpr (kTmaInput)
+        load_tma_stages(block, 0, 2);
       if constexpr (kPairedGateUp) {
         fuse_moe::w4a8_kernels::quantize_paired_gateup<kM, kN>(
             math_c, static_cast<__nv_fp8_e4m3 *>(output), output_scale, row_base,
-            valid_rows - tile_m * kM, tile_n);
+            valid_rows - tile_m * kM, tile_n, n / 2, swiglu_limit);
       } else if (threadIdx.x < 128) {
         auto global_c = make_tensor(
             make_gmem_ptr(static_cast<Tout *>(output) + static_cast<int64_t>(first) * n),
@@ -361,8 +499,14 @@ __global__ void __launch_bounds__(Config::kThreads,
       }
       // Publish all C reads before the async proxy reuses the aliased stages.
       if constexpr (kTmaInput) cutlass::arch::fence_view_async_shared();
+      // The next task's bulk prefill starts at slot 0. All current B/relative
+      // transactions have drained, and C never aliases their storage.
+      if constexpr (kTmaWeight) cutlass::arch::fence_view_async_shared();
       __syncthreads();
-      if constexpr (kTmaInput) load_tma_stages(block, 2, kStages);
+      if constexpr (kTmaRing)
+        prefetch_tma_ring_task(block, 2, kStages);
+      else if constexpr (kTmaInput)
+        load_tma_stages(block, 2, kStages);
     };
     if constexpr (kGather && kM == 40) {
       const int remaining_rows = valid_rows - tile_m * kM;
@@ -381,17 +525,18 @@ __global__ void __launch_bounds__(Config::kThreads,
     } else {
       run_math(Int<kM>{});
     }
-    if constexpr (kTmaInput) phase ^= 1;
+    if constexpr (kTmaWeight || (kTmaInput && !kTmaRing)) phase ^= 1;
   }
 }
 
 }  // namespace kernels
 
-W4A8GemmPlan group_gemm_w4a8_plan(int expanded_rows, int n, int k) {
-  if (expanded_rows < 0 || !((n == 1024 && k == 2048) || (n == 2048 && k == 512))) return {0, 0, 0};
+W4A8GemmPlan group_gemm_w4a8_plan(int expanded_rows, int n, int k, bool gate_up) {
+  if (expanded_rows < 0 || n <= 0 || k <= 0 || n % (gate_up ? 512 : 256) != 0 || k % 256 != 0)
+    return {0, 0, 0};
   // Share one M-tile prefix while specializing N/stages to each projection.
   const int tile_m = expanded_rows <= 512 ? 8 : expanded_rows <= 4096 ? 16 : 40;
-  if (n == 1024) {
+  if (gate_up) {
     if (tile_m == 40) return {40, 256, 5};
     if (tile_m == 16) return {16, 512, 3};
     if (expanded_rows <= 8) return {8, 64, 4};
@@ -401,18 +546,21 @@ W4A8GemmPlan group_gemm_w4a8_plan(int expanded_rows, int n, int k) {
   return {tile_m, tile_m == 40 ? 256 : 128, 4};
 }
 
-bool group_gemm_w4a8_async(void *output, const void *x, const float *x_scale, const void *w4,
-                           const uint8_t *relative, const float *common_scale,
-                           const int *row_indices, const int *seqlens, const int *cu_seqlens,
-                           const void *task_map, int task_map_len, int source_rows, int output_rows,
-                           int n, int k, cudaStream_t stream, float *output_scale) {
+static bool launch_group_gemm_w4a8(void *output, const void *x, const float *x_scale,
+                                   const void *w4, const uint8_t *relative,
+                                   const float *common_scale, const int *row_indices,
+                                   const int *seqlens, const int *cu_seqlens, const void *task_map,
+                                   int task_map_len, int source_rows, int output_rows, int n, int k,
+                                   cudaStream_t stream, float *output_scale, float swiglu_limit,
+                                   bool gate_up) {
   using namespace cute;  // NOLINT
   if (output_rows == 0) return true;
-  const W4A8GemmPlan plan = group_gemm_w4a8_plan(output_rows, n, k);
-  if (plan.tile_m == 0 || source_rows <= 0 || output_rows < 0 || task_map == nullptr ||
-      task_map_len <= 0 || ((row_indices != nullptr) != (n == 1024)) ||
-      ((output_scale != nullptr) != (n == 1024 && plan.tile_n >= 256)))
+  const W4A8GemmPlan plan = group_gemm_w4a8_plan(output_rows, n, k, gate_up);
+  if (plan.tile_m == 0 || source_rows <= 0 || task_map == nullptr || task_map_len <= 0 ||
+      (gate_up && row_indices == nullptr) ||
+      ((output_scale != nullptr) != (gate_up && plan.tile_n >= 256)))
     return false;
+  const bool legacy_shape = gate_up ? (n == 1024 && k == 2048) : (n == 2048 && k == 512);
   bool launched = false;
   auto launch = [&](auto m_tag, auto n_tag, auto stages_tag, auto gather_tag) {
     constexpr int kM = decltype(m_tag)::value;
@@ -420,41 +568,74 @@ bool group_gemm_w4a8_async(void *output, const void *x, const float *x_scale, co
     constexpr int kStages = decltype(stages_tag)::value;
     constexpr bool kGather = decltype(gather_tag)::value;
     using Config = w4a8_detail::W4A8GemmConfig<bfloat16_t, kM, kN, 128, kStages>;
-    const int shared = Config::kShmSize + kM * sizeof(int);
-    auto enqueue = [&](auto tma_a, auto tma_as) {
-      auto kernel = kernels::group_gemm_w4a8_kernel<Config, kGather, decltype(tma_a),
-                                                  decltype(tma_as)>;
-      if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared) !=
+    auto enqueue = [&](auto legacy_shape_tag, auto tma_a, auto tma_as) {
+      constexpr bool kLegacyShape = decltype(legacy_shape_tag)::value;
+      constexpr bool kTmaWeight = std::is_same_v<decltype(tma_a), kernels::W13BulkWeights>;
+      const int shared =
+          Config::kShmSize + kM * sizeof(int) + (kTmaWeight ? kStages * sizeof(uint64_t) : 0);
+      constexpr bool kTmaRing =
+          !kLegacyShape && !kTmaWeight && !std::is_same_v<decltype(tma_a), decltype(nullptr)>;
+      auto kernel = kernels::group_gemm_w4a8_kernel<Config, kGather, kLegacyShape, decltype(tma_a),
+                                                    decltype(tma_as)>;
+      const int extra_scale_bytes =
+          kTmaRing ? (kernels::kHy4DownScaleGroups - kStages) * kM * sizeof(float) : 0;
+      const int shared_bytes = shared + extra_scale_bytes;
+      if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes) !=
           cudaSuccess)
         return;
       // Match resident-CTA waves for the two larger native configurations.
       const int multiplier = kM == 40 ? 6 : (kGather && kM == 16 ? 4 : grid_multiplier(kM));
       const int full_grid = get_sm_count() * multiplier;
       dim3 grid(task_map_len < full_grid ? task_map_len : full_grid);
-      kernel<<<grid, Config::kThreads, shared, stream>>>(
+      kernel<<<grid, Config::kThreads, shared_bytes, stream>>>(
           output, x, x_scale, static_cast<const int32_t *>(w4), relative, common_scale, row_indices,
-          seqlens, cu_seqlens, static_cast<const int4 *>(task_map), task_map_len, source_rows,
-          output_scale, tma_a, tma_as);
+          seqlens, cu_seqlens, static_cast<const int4 *>(task_map), task_map_len, source_rows, n, k,
+          output_scale, swiglu_limit, tma_a, tma_as);
       launched = cudaGetLastError() == cudaSuccess;
     };
-    if constexpr (!kGather && kM == 40 && kN == 256 && kStages == 4) {
-      if (output_rows >= 32768) {
-        auto a = make_tensor(make_gmem_ptr(static_cast<const typename Config::Tin *>(x)),
-                             make_shape(source_rows, Int<512>{}), make_stride(Int<512>{}, Int<1>{}));
-        auto scales = make_tensor(make_gmem_ptr(x_scale), make_shape(source_rows * 4));
-        auto tma_a = make_tma_copy(SM90_TMA_LOAD{}, a,
-                                   take<0, 2>(typename Config::SmemLayoutA{}));
-        auto tma_as = make_tma_copy(SM90_TMA_LOAD{}, scales,
-                                    make_layout(make_shape(Int<4 * kM>{})));
-        static_assert(decltype(tma_a)::NumValSrc == kM * 128);
-        static_assert(decltype(tma_as)::NumValSrc == kM * 4);
-        enqueue(tma_a, tma_as);
+    if constexpr (kGather && kM == 40 && kN == 256 && kStages == 5) {
+      if (n == 3072 && k == kernels::kW13BulkK && output_rows >= 32768) {
+        enqueue(std::false_type{}, kernels::W13BulkWeights{}, nullptr);
         return;
       }
     }
-    enqueue(nullptr, nullptr);
+    if constexpr (!kGather && kM == 40 && kN == 256 && kStages == 4) {
+      if (legacy_shape && output_rows >= 32768) {
+        auto a =
+            make_tensor(make_gmem_ptr(static_cast<const typename Config::Tin *>(x)),
+                        make_shape(source_rows, Int<512>{}), make_stride(Int<512>{}, Int<1>{}));
+        auto scales = make_tensor(make_gmem_ptr(x_scale), make_shape(source_rows * 4));
+        auto tma_a = make_tma_copy(SM90_TMA_LOAD{}, a, take<0, 2>(typename Config::SmemLayoutA{}));
+        auto tma_as =
+            make_tma_copy(SM90_TMA_LOAD{}, scales, make_layout(make_shape(Int<4 * kM>{})));
+        static_assert(decltype(tma_a)::NumValSrc == kM * 128);
+        static_assert(decltype(tma_as)::NumValSrc == kM * 4);
+        enqueue(std::true_type{}, tma_a, tma_as);
+        return;
+      }
+      if (n == kernels::kHy4DownWidth && k == kernels::kHy4DownWidth && output_rows >= 32768) {
+        using Width = Int<kernels::kHy4DownWidth>;
+        using ScaleGroups = Int<kernels::kHy4DownScaleGroups>;
+        auto a = make_tensor(make_gmem_ptr(static_cast<const typename Config::Tin *>(x)),
+                             make_shape(source_rows, Width{}), make_stride(Width{}, Int<1>{}));
+        auto scales = make_tensor(make_gmem_ptr(x_scale), make_shape(ScaleGroups{}, source_rows),
+                                  make_stride(Int<1>{}, ScaleGroups{}));
+        auto tma_a = make_tma_copy(SM90_TMA_LOAD{}, a, take<0, 2>(typename Config::SmemLayoutA{}));
+        // A 12x40 tensor map preserves [row, group] and zero-fills physical row tails.
+        auto tma_as = make_tma_copy(SM90_TMA_LOAD{}, scales,
+                                    make_layout(make_shape(ScaleGroups{}, Int<kM>{})));
+        static_assert(decltype(tma_a)::NumValSrc == kM * 128);
+        static_assert(decltype(tma_as)::NumValSrc == kM * kernels::kHy4DownScaleGroups);
+        enqueue(std::false_type{}, tma_a, tma_as);
+        return;
+      }
+    }
+    if (legacy_shape)
+      enqueue(std::true_type{}, nullptr, nullptr);
+    else
+      enqueue(std::false_type{}, nullptr, nullptr);
   };
-  if (row_indices) {
+  if (gate_up) {
     if (plan.tile_m == 40)
       launch(Int<40>{}, Int<256>{}, Int<5>{}, std::true_type{});
     else if (plan.tile_m == 16)
@@ -474,6 +655,28 @@ bool group_gemm_w4a8_async(void *output, const void *x, const float *x_scale, co
       launch(Int<8>{}, Int<128>{}, Int<4>{}, std::false_type{});
   }
   return launched;
+}
+
+bool group_gemm_w4a8_scatter_async(void *output, const void *x, const float *x_scale,
+                                   const void *w4, const uint8_t *relative,
+                                   const float *common_scale, const int *row_indices,
+                                   const int *seqlens, const int *cu_seqlens, const void *task_map,
+                                   int task_map_len, int source_rows, int output_rows, int n, int k,
+                                   cudaStream_t stream, float *output_scale, float swiglu_limit) {
+  return launch_group_gemm_w4a8(output, x, x_scale, w4, relative, common_scale, row_indices,
+                                seqlens, cu_seqlens, task_map, task_map_len, source_rows,
+                                output_rows, n, k, stream, output_scale, swiglu_limit, true);
+}
+
+bool group_gemm_w4a8_multistage_async(void *output, const void *x, const float *x_scale,
+                                      const void *w4, const uint8_t *relative,
+                                      const float *common_scale, const int *seqlens,
+                                      const int *cu_seqlens, const void *task_map, int task_map_len,
+                                      int source_rows, int output_rows, int n, int k,
+                                      cudaStream_t stream) {
+  return launch_group_gemm_w4a8(output, x, x_scale, w4, relative, common_scale, nullptr, seqlens,
+                                cu_seqlens, task_map, task_map_len, source_rows, output_rows, n, k,
+                                stream, nullptr, 0.0f, false);
 }
 
 }  // namespace group_gemm_cp_async

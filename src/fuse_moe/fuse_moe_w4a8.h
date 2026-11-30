@@ -1,20 +1,59 @@
 // Copyright (C) 2026 Tencent.
+
 #ifndef SRC_FUSE_MOE_FUSE_MOE_W4A8_H_
 #define SRC_FUSE_MOE_FUSE_MOE_W4A8_H_
 
 #include <cuda_runtime_api.h>
-#include <stddef.h>
 #include <stdint.h>
 
 namespace hpc {
 namespace fuse_moe {
 
-// One per-call workspace, owned by the caller until current-stream completion.
-size_t fuse_moe_w4a8_workspace_size(int num_seq, int top_k);
-bool fuse_moe_w4a8_async(void *output, const void *x, const void *w13, const uint8_t *s13,
-                         const float *ss13, const void *w2, const uint8_t *s2, const float *ss2,
-                         const int *ids, const float *weights, void *workspace, int num_seq,
-                         int top_k, cudaStream_t stream);
+struct W4A8MoeShape {
+  int num_seq;
+  int top_k;
+  int num_experts;
+  int hidden_size;
+  int intermediate_size;
+};
+
+struct W4A8MoePlan {
+  int total_num_seq;
+  int tile_m;
+  int gate_up_num_tile_n;
+  int down_num_tile_n;
+  int gate_up_task_map_len;
+  int down_task_map_len;
+  bool fuse_gate_up_quant;
+};
+
+// Views into per-call scratch storage owned by the entry point.
+struct W4A8MoeWorkspace {
+  void *gate_up_input;
+  float *gate_up_input_scale;
+  void *down_input;
+  float *down_input_scale;
+  void *gate_up_output;
+  void *down_output;
+  int *row_indices;
+  int *topk_pos;
+  int *seqlens;
+  int *cu_seqlens;
+  int *tiles;
+  int *cu_tiles;
+  void *gate_up_task_map;
+  void *down_task_map;
+};
+
+W4A8MoePlan make_w4a8_moe_plan(const W4A8MoeShape &shape);
+
+bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *gate_up_weight_ptr,
+                         const uint8_t *gate_up_scale_ptr, const float *gate_up_common_scale_ptr,
+                         const void *down_weight_ptr, const uint8_t *down_scale_ptr,
+                         const float *down_common_scale_ptr, const int *topk_ids_ptr,
+                         const float *topk_scale_ptr, const W4A8MoeWorkspace &workspace,
+                         const W4A8MoeShape &shape, const W4A8MoePlan &plan, float swiglu_limit,
+                         cudaStream_t stream);
 
 }  // namespace fuse_moe
 }  // namespace hpc

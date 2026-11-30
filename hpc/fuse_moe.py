@@ -2,7 +2,7 @@
 
 import torch
 from torch import Tensor
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 def fuse_moe_w4a8(
@@ -16,25 +16,31 @@ def fuse_moe_w4a8(
     topk_ids: Tensor,
     topk_weights: Tensor,
     output: Tensor = None,
+    *,
+    swiglu_limit: Optional[float] = None,
 ) -> Tensor:
-    """Run the native H20 E256/H2048/I512 MXFP4/FP8 MoE.
+    """Run the native single-GPU H20 MXFP4/FP8 MoE.
 
-    ``x`` is BF16 [M,2048]; Top-K IDs are int32 [M,K], 1<=K<=8,
-    in [0,256), and their weights are FP32 with the same shape. Weight
-    triples come from ``prepare_w4a8_weights``. Preparation is
-    offline; forward includes dynamic g128 input quantization, routing,
-    both GEMMs, BF16 SiLU/multiply, second quantization, and Top-K sum.
-    IDs are trusted device metadata. Forward performs no CPU contents read.
-    The BF16 [M,2048] result optionally aliases preallocated ``output``.
+    ``x`` is BF16 [M,H]. W13 and W2 are the prepared triples for logical
+    weights [E,2I,H] and [E,H,I]. H and I are positive multiples of 256,
+    and E is in [1,512]. Top-K IDs are int32 [M,K] with 1<=K<=min(16,E)
+    and values in [0,E). Their FP32 weights have the same shape.
+
+    If supplied, the positive ``swiglu_limit`` caps the gate and clamps
+    the up projection to [-limit, limit] before SiLU/multiply. IDs are
+    trusted device metadata. The BF16 [M,H] result optionally aliases
+    the preallocated ``output``.
     """
     return torch.ops.hpc.fuse_moe_w4a8(
-        x, w13, s13, ss13, w2, s2, ss2, topk_ids, topk_weights, output
+        x, w13, s13, ss13, w2, s2, ss2, topk_ids, topk_weights, output, swiglu_limit
     )
 
 
 @torch.library.register_fake("hpc::fuse_moe_w4a8")
-def fuse_moe_w4a8_fake(x, w13, s13, ss13, w2, s2, ss2, topk_ids, topk_weights, output=None):
-    return output if output is not None else x.new_empty((x.shape[0], 2048), dtype=torch.bfloat16)
+def fuse_moe_w4a8_fake(
+    x, w13, s13, ss13, w2, s2, ss2, topk_ids, topk_weights, output=None, swiglu_limit=None
+):
+    return output if output is not None else x.new_empty(x.shape, dtype=torch.bfloat16)
 
 
 def count_and_gather(

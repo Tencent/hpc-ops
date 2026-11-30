@@ -44,7 +44,7 @@ def moe_case():
         )
         raw[name] = weight, scale
         prepared.extend(prepare_w4a8_weights(weight, scale))
-    source = torch.randn(2048, 2048, device="cuda", generator=generator).bfloat16()
+    source = torch.randn(4096, 2048, device="cuda", generator=generator).bfloat16()
     experts = torch.tensor([0, 1, 17, 31, 63, 127, 192, 255], device="cuda", dtype=torch.int32)
     original_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -79,23 +79,31 @@ def _decode_expert(raw, expert):
     return lut[codes] * torch.exp2(scales[expert].float() - 127).repeat_interleave(32, -1)
 
 
-def _reference(arguments, raw):
+def _reference(arguments, raw, *, swiglu_limit=None, expert_lookup=None):
     x, *_, ids, weights = arguments
     m, top_k = ids.shape
+    intermediate = raw["w13"][0].size(1) // 2
     flat_ids = ids.flatten()
-    active = flat_ids.unique().cpu().tolist()
+    active = [
+        (expert, expert if expert_lookup is None else expert_lookup[expert])
+        for expert in flat_ids.unique().cpu().tolist()
+    ]
     qx = _quant_dequant(x)
-    gate_up = torch.empty(m * top_k, 1024, device=x.device, dtype=torch.bfloat16)
-    for expert in active:
+    gate_up = torch.empty(m * top_k, 2 * intermediate, device=x.device, dtype=torch.bfloat16)
+    for expert, raw_index in active:
         slots = torch.where(flat_ids == expert)[0]
-        gate_up[slots] = (qx[slots // top_k] @ _decode_expert(raw["w13"], expert).T).bfloat16()
-    middle = (F.silu(gate_up[:, :512].float()) * gate_up[:, 512:].float()).bfloat16()
+        gate_up[slots] = (qx[slots // top_k] @ _decode_expert(raw["w13"], raw_index).T).bfloat16()
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    if swiglu_limit is not None:
+        gate = gate.clamp(max=swiglu_limit)
+        up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+    middle = (F.silu(gate) * up).bfloat16()
     qm = _quant_dequant(middle)
-    down = torch.empty(m * top_k, 2048, device=x.device, dtype=torch.bfloat16)
-    for expert in active:
+    down = torch.empty(m * top_k, x.size(1), device=x.device, dtype=torch.bfloat16)
+    for expert, raw_index in active:
         slots = torch.where(flat_ids == expert)[0]
-        down[slots] = (qm[slots] @ _decode_expert(raw["w2"], expert).T).bfloat16()
-    return (down.reshape(m, top_k, 2048).float() * weights[..., None]).sum(1).bfloat16()
+        down[slots] = (qm[slots] @ _decode_expert(raw["w2"], raw_index).T).bfloat16()
+    return (down.reshape(m, top_k, x.size(1)).float() * weights[..., None]).sum(1).bfloat16()
 
 
 def _assert_reference(actual, reference):
@@ -107,7 +115,19 @@ def _assert_reference(actual, reference):
 
 @requires_sm90
 @pytest.mark.parametrize(
-    "m,top_k", [(1, 1), (1, 8), (4, 8), (16, 8), (17, 2), (129, 8), (1024, 8), (2048, 8)]
+    "m,top_k",
+    [
+        (1, 1),
+        (1, 8),
+        (4, 8),
+        (16, 8),
+        (17, 2),
+        (129, 8),
+        (1024, 8),
+        (2048, 8),
+        pytest.param(4095, 8, id="before-w2-tma"),
+        pytest.param(4096, 8, id="w2-tma"),
+    ],
 )
 def test_w4a8_moe_original_mxfp4_reference(moe_case, m, top_k):
     arguments, raw = moe_case(m, top_k)
@@ -185,19 +205,200 @@ def test_w4a8_moe_graph_updates_routes_and_reuses_output(moe_case, m):
         _assert_reference(actual, reference)
 
 
+def _make_shape_case(num_experts, hidden, intermediate, top_k):
+    # Exercise both ends of the expert ID space. Pack only the experts selected by
+    # the tests so preparation does not allocate temporaries for all 512 experts.
+    selected = sorted(set(range(top_k)) | set(range(num_experts - top_k, num_experts)))
+    active = torch.tensor(selected, device="cuda", dtype=torch.int64)
+    expert_lookup = {expert: index for index, expert in enumerate(selected)}
+    generator = torch.Generator(device="cuda").manual_seed(2029)
+    raw, prepared = {}, []
+    for name, n, k in (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate)):
+        weight = torch.randint(
+            0,
+            256,
+            (len(selected), n, k // 2),
+            dtype=torch.uint8,
+            device="cuda",
+            generator=generator,
+        )
+        scale = torch.randint(
+            120,
+            123,
+            (len(selected), n, k // 32),
+            dtype=torch.uint8,
+            device="cuda",
+            generator=generator,
+        )
+        raw[name] = weight, scale
+        packed, relative, common = prepare_w4a8_weights(weight, scale)
+        for tensor, inactive_value in ((packed, 0), (relative, 1), (common, 1)):
+            full = tensor.new_full((num_experts, *tensor.shape[1:]), inactive_value)
+            full.index_copy_(0, active, tensor)
+            prepared.append(full)
+
+    def get(m):
+        x = (8 * torch.randn(m, hidden, device="cuda", generator=generator)).bfloat16()
+        ids = active[-top_k:].int().expand(m, -1).contiguous()
+        weights = torch.randn(m, top_k, device="cuda", generator=generator).softmax(-1)
+        return x, *prepared, ids, weights
+
+    return get, raw, expert_lookup
+
+
+@pytest.fixture(scope="module")
+def hy4_moe_case():
+    case = _make_shape_case(512, 1536, 1536, 16)
+    original_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield case
+    torch.backends.cuda.matmul.allow_tf32 = original_tf32
+
+
 @requires_sm90
-def test_w4a8_moe_empty_and_fake_outputs(moe_case):
-    arguments, _ = moe_case(0, 8)
-    actual = hpc.fuse_moe_w4a8(*arguments)
-    assert actual.shape == (0, 2048) and actual.device == arguments[0].device
+@pytest.mark.parametrize(
+    "m",
+    [pytest.param(1, id="unfused"), pytest.param(6, id="fused"), pytest.param(257, id="m40-tile")],
+)
+def test_w4a8_hy4_clamped_moe(hy4_moe_case, m):
+    get, raw, expert_lookup = hy4_moe_case
+    arguments = get(m)
+    reference = _reference(arguments, raw, swiglu_limit=10.0, expert_lookup=expert_lookup)
+    _assert_reference(hpc.fuse_moe_w4a8(*arguments, swiglu_limit=10.0), reference)
+    # A missed clamp must exceed the numerical tolerance by a wide margin.
+    unclamped = _reference(arguments, raw, expert_lookup=expert_lookup)
+    assert (unclamped.float() - reference.float()).norm() > 0.25 * unclamped.float().norm()
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "m",
+    [
+        pytest.param(2047, id="before-tma"),
+        pytest.param(2048, id="at-tma-threshold"),
+        pytest.param(2049, id="tma-partial-tile"),
+    ],
+)
+def test_w4a8_hy4_tma_boundary(hy4_moe_case, m):
+    get, raw, expert_lookup = hy4_moe_case
+    arguments = get(m)
+    reference = _reference(arguments, raw, swiglu_limit=10.0, expert_lookup=expert_lookup)
+    _assert_reference(hpc.fuse_moe_w4a8(*arguments, swiglu_limit=10.0), reference)
+
+
+@requires_sm90
+@pytest.mark.parametrize("m", [pytest.param(129, id="cp-async"), pytest.param(2048, id="tma")])
+def test_w4a8_hy4_clamped_graph_updates_high_expert_routes(hy4_moe_case, m):
+    get, raw, expert_lookup = hy4_moe_case
+    arguments = get(m)
+    x, *_, ids, weights = arguments
+    output = torch.empty_like(x)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        hpc.fuse_moe_w4a8(*arguments, output=output, swiglu_limit=10.0)
+    stream.synchronize()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = hpc.fuse_moe_w4a8(*arguments, output=output, swiglu_limit=10.0)
+    assert actual.data_ptr() == output.data_ptr()
+
+    high = ids.clone()
+    mixed = high.clone()
+    mixed[::3].sub_(496)
+    # The last expert gets a single row at the end of the grouped activation buffer.
+    single_row_tail = high.clone()
+    single_row_tail[:-1, -1] = 0
+    for route in (mixed, high, single_row_tail, mixed):
+        ids.copy_(route)
+        x.copy_(x.roll(1, -1))
+        weights.copy_(weights.roll(1, -1))
+        reference = _reference(arguments, raw, swiglu_limit=10.0, expert_lookup=expert_lookup)
+        eager = hpc.fuse_moe_w4a8(*arguments, swiglu_limit=10.0)
+        output.fill_(float("nan"))
+        graph.replay()
+        _assert_reference(actual, reference)
+        assert torch.equal(actual, eager)
+
+
+@requires_sm90
+def test_w4a8_moe_rejects_invalid_clamp(moe_case):
     arguments, _ = moe_case(1, 8)
-    with FakeTensorMode() as mode:
-        fake = tuple(mode.from_tensor(tensor) for tensor in arguments)
-        actual = hpc.fuse_moe_w4a8(*fake)
-        assert actual.shape == (1, 2048) and actual.dtype == torch.bfloat16
-        assert actual.device == fake[0].device
-        output = torch.empty_like(actual)
-        assert hpc.fuse_moe_w4a8(*fake, output=output) is output
+    with pytest.raises(RuntimeError, match="swiglu_limit"):
+        hpc.fuse_moe_w4a8(*arguments, swiglu_limit=float("nan"))
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "num_experts,hidden,intermediate,top_k,m",
+    [
+        (64, 3072, 768, 8, 3),
+        (1, 256, 256, 1, 3),
+        pytest.param(63, 512, 2048, 3, 171, id="odd-experts-and-top-k"),
+        pytest.param(1, 256, 256, 1, 4097, id="short-k-large-m"),
+    ],
+)
+def test_w4a8_moe_other_shapes(num_experts, hidden, intermediate, top_k, m):
+    get, raw, expert_lookup = _make_shape_case(num_experts, hidden, intermediate, top_k)
+    arguments = get(m)
+    original_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        reference = _reference(arguments, raw, expert_lookup=expert_lookup)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = original_tf32
+    _assert_reference(hpc.fuse_moe_w4a8(*arguments), reference)
+
+    if num_experts == 1:
+        x, *prepared, ids, weights = arguments
+        with pytest.raises(RuntimeError):
+            hpc.fuse_moe_w4a8(x, *prepared, ids.repeat(1, 2), weights.repeat(1, 2))
+
+
+@requires_sm90
+def test_w4a8_moe_empty_and_fake_outputs(moe_case, hy4_moe_case):
+    original, _ = moe_case(1, 8)
+    get_hy4, _, _ = hy4_moe_case
+    for arguments, limit in ((original, None), (get_hy4(1), 10.0)):
+        x, *prepared, ids, weights = arguments
+        actual = hpc.fuse_moe_w4a8(x[:0], *prepared, ids[:0], weights[:0], swiglu_limit=limit)
+        assert actual.shape == (0, x.size(1)) and actual.device == x.device
+        with FakeTensorMode() as mode:
+            fake = tuple(mode.from_tensor(tensor) for tensor in arguments)
+            actual = hpc.fuse_moe_w4a8(*fake, swiglu_limit=limit)
+            assert actual.shape == x.shape and actual.dtype == torch.bfloat16
+            assert actual.device == fake[0].device
+            output = torch.empty_like(actual)
+            assert hpc.fuse_moe_w4a8(*fake, output=output, swiglu_limit=limit) is output
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "experts,hidden,intermediate,message",
+    [
+        pytest.param(0, 256, 256, r"number of experts must be in \[1,512\]", id="no-experts"),
+        pytest.param(
+            513, 256, 256, r"number of experts must be in \[1,512\]", id="too-many-experts"
+        ),
+        pytest.param(
+            1, 128, 256, "H and I must be positive multiples of 256", id="unaligned-hidden"
+        ),
+        pytest.param(
+            1, 256, 128, "H and I must be positive multiples of 256", id="unaligned-intermediate"
+        ),
+    ],
+)
+def test_w4a8_moe_rejects_unsupported_shape(experts, hidden, intermediate, message):
+    x = torch.empty((1, hidden), device="cuda", dtype=torch.bfloat16)
+    w13 = x.new_empty((experts, hidden // 64, 16 * intermediate), dtype=torch.int32)
+    s13 = x.new_empty((experts, hidden // 32, 2 * intermediate), dtype=torch.uint8)
+    w2 = x.new_empty((experts, intermediate // 64, 8 * hidden), dtype=torch.int32)
+    s2 = x.new_empty((experts, intermediate // 32, hidden), dtype=torch.uint8)
+    common = x.new_empty((experts,), dtype=torch.float32)
+    ids = x.new_zeros((1, 1), dtype=torch.int32)
+    weights = x.new_ones((1, 1), dtype=torch.float32)
+    with pytest.raises(RuntimeError, match=message):
+        hpc.fuse_moe_w4a8(x, w13, s13, common, w2, s2, common, ids, weights)
 
 
 @requires_sm90
@@ -222,7 +423,7 @@ def test_w4a8_moe_rejects_invalid_metadata(moe_case, invalid):
 
 
 @requires_sm90
-@pytest.mark.parametrize("top_k", [0, 9])
+@pytest.mark.parametrize("top_k", [0, 17])
 def test_w4a8_moe_rejects_topk_shape(moe_case, top_k):
     arguments, _ = moe_case(4, 8)
     arguments = list(arguments)

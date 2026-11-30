@@ -9,52 +9,11 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-#include "src/group_gemm/sm90/cp_async/config.h"
+#include "cute/tensor.hpp"
 
 namespace hpc {
 namespace group_gemm_cp_async {
 namespace w4a8_detail {
-
-template <int kTileM>
-CUTE_HOST_DEVICE constexpr auto select_rs_mma() {
-  if constexpr (kTileM == 8) {
-    return cute::SM90_64x8x32_F32E4M3E4M3_RS_TN<>{};
-  } else if constexpr (kTileM == 16) {
-    return cute::SM90_64x16x32_F32E4M3E4M3_RS_TN<>{};
-  } else if constexpr (kTileM == 32) {
-    return cute::SM90_64x32x32_F32E4M3E4M3_RS_TN<>{};
-  } else {
-    static_assert(kTileM == 40);
-    return cute::SM90_64x40x32_F32E4M3E4M3_RS_TN<>{};
-  }
-}
-
-// A is the activation in the operator's naming. SwapAB puts weights into
-// WGMMA register operand A, and the existing swizzled activation into operand B.
-template <typename Tout, int kTileM, int kTileN = 64, int kTileK = 128, int kStages = 3>
-struct W4A8GemmConfig
-    : config::FP8GemmConfig<cute::float_e4m3_t, Tout, kTileM, kTileN, kTileK, kStages> {
-  static_assert(kTileK == 128 && kTileN % 64 == 0);
-  using Base = config::FP8GemmConfig<cute::float_e4m3_t, Tout, kTileM, kTileN, kTileK, kStages>;
-  static constexpr int kWarpGroups = kTileN >= 256 || (kTileN == 128 && kTileM == 40) ? 2 : 1;
-  static constexpr int kThreads = 128 * kWarpGroups;
-  static constexpr int kPanelsPerWarpGroup = kTileN / (64 * kWarpGroups);
-  static_assert(kTileN % (64 * kWarpGroups) == 0);
-  using WarpGroupLayout = decltype(cute::make_layout(
-      cute::make_shape(cute::Int<kWarpGroups>{}, cute::Int<1>{}, cute::Int<1>{})));
-  using TiledMMA = decltype(cute::make_tiled_mma(select_rs_mma<kTileM>(), WarpGroupLayout{}));
-  // M40 has five groups of eight values and uses the four-value store atom.
-  using R2SCopyAtomC =
-      std::conditional_t<kTileM == 40, cute::Copy_Atom<cute::SM90_U16x4_STSM_T, Tout>,
-                         typename Base::R2SCopyAtomC>;
-  static constexpr int kPackedStageBytes = kTileN * kTileK / 2;
-  static constexpr int kRelativeStageBytes = kTileN * (kTileK / 32);
-  static constexpr int kScaleStageBytes = kTileM * sizeof(float);
-  static constexpr int shm_xw =
-      cute::cosize(typename Base::SmemLayoutA{}) +
-      kStages * (kPackedStageBytes + kRelativeStageBytes + kScaleStageBytes);
-  static constexpr int kShmSize = shm_xw > Base::shm_y ? shm_xw : Base::shm_y;
-};
 
 __device__ __forceinline__ void copy_weight_16(void *destination, const void *source) {
   const uint32_t shared = static_cast<uint32_t>(__cvta_generic_to_shared(destination));
@@ -84,8 +43,9 @@ __device__ __forceinline__ void issue_weight_stage(uint8_t *shared_weight, uint8
       const int64_t row = static_cast<int64_t>(expert) * (k / 64) + k_base / 64 + plane;
       int column = tile * 64;
       if constexpr (kPairedGateUp)
-        column = (tile % (Config::kTileN / 128)) * 64 + (tile / (Config::kTileN / 128)) * 512;
-      const auto *source = weight + row * (n * 8) + (n_base + column) * 8 + local_thread * 4;
+        column = (tile % (Config::kTileN / 128)) * 64 + (tile / (Config::kTileN / 128)) * (n / 2);
+      const auto *source =
+          weight + row * n * 8 + static_cast<int64_t>(n_base + column) * 8 + local_thread * 4;
       const int offset = ((plane * (Config::kTileN / 64) + tile) * 128 + local_thread) * 16;
       copy_weight_16(shared_weight + offset, source);
     }
@@ -93,10 +53,14 @@ __device__ __forceinline__ void issue_weight_stage(uint8_t *shared_weight, uint8
 #pragma unroll
   for (int unit = thread; unit < Config::kRelativeStageBytes / 16; unit += Config::kThreads) {
     const int byte = unit * 16;
-    const int source_byte =
-        kPairedGateUp ? byte % (2 * Config::kTileN) + (byte / (2 * Config::kTileN)) * 2048 : byte;
+    int64_t source_byte = byte;
+    if constexpr (kPairedGateUp) {
+      constexpr int kHalfTileBytes = 2 * Config::kTileN;
+      source_byte = byte % kHalfTileBytes + static_cast<int64_t>(byte / kHalfTileBytes) * n * 2;
+    }
     const int64_t row = static_cast<int64_t>(expert) * (k / 128) + k_base / 128;
-    copy_weight_16(shared_relative + byte, relative + row * (n * 4) + n_base * 4 + source_byte);
+    copy_weight_16(shared_relative + byte,
+                   relative + row * n * 4 + static_cast<int64_t>(n_base) * 4 + source_byte);
   }
 }
 

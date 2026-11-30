@@ -2,9 +2,10 @@
 
 `hpc.fuse_moe_w4a8` runs the complete native SM90 routed expert FFN:
 GPU routing, group128 FP8 activation quantization, two W4A8 GEMMs,
-SiLU/multiply, and weighted Top-K reduction. It supports E256/H2048/I512,
-BF16 input/output, and 1–8 selected experts per token. Router/Top-K selection,
-shared experts and communication are outside this operator and benchmark.
+SiLU/multiply, and weighted Top-K reduction. It accepts BF16 input and output,
+1–512 experts on a single GPU, positive multiples of 256 for `H` and `I`,
+and `1 <= Top-K <= min(16, E)`. The caller handles Top-K selection, shared
+experts, and communication.
 
 ```python
 import hpc
@@ -13,9 +14,15 @@ from hpc.w4a8 import prepare_w4a8_weights
 # Once per checkpoint, outside forward and CUDA Graph capture.
 w13 = prepare_w4a8_weights(raw_w13.cuda(), raw_s13.cuda())
 w2 = prepare_w4a8_weights(raw_w2.cuda(), raw_s2.cuda())
-# x: BF16 [M,2048]; ids: int32 [M,K]; probabilities: FP32 [M,K].
-y = hpc.fuse_moe_w4a8(x, *w13, *w2, ids, probabilities, output=None)
+# x: BF16 [M,H], ids: int32 [M,Top-K], probabilities: FP32 [M,Top-K].
+y = hpc.fuse_moe_w4a8(x, *w13, *w2, ids, probabilities)
 ```
+
+The logical W13 and W2 shapes are `[E,2I,H]` and `[E,H,I]`. For a routed
+layer with Hy4-flash geometry (`E=512`, `H=I=1536`, `Top-K=16`), pass its
+1536-wide latent input and `swiglu_limit=10.0`. The limit caps the gate
+from above and clamps the up projection to `[-limit, limit]` before
+SiLU/multiply. The default `None` uses ordinary SwiGLU.
 
 Preparation accepts original E2M1 weights `[E,N,K/2]` and E8M0 group32 scales
 `[E,N,K/32]`. Strict conversion requires each expert's exponent span to be at
@@ -29,9 +36,9 @@ Packed tensors use a private kernel layout. Regenerate them with the matching
 not interchangeable, even when their tensor shapes match.
 
 Forward inputs must be contiguous on the same CUDA device. IDs must be in
-`[0,256)`; forward does not read them back to the CPU for validation. Input and
+`[0,E)`; forward does not read them back to the CPU for validation. Input and
 packed weight/relative-scale storage must be 16-byte aligned. An optional output
-must be contiguous BF16 `[M,2048]`, 16-byte aligned, and not overlap inputs.
+must be contiguous BF16 `[M,H]`, 16-byte aligned, and not overlap inputs.
 Routing metadata is rebuilt on the GPU, including when values change during
 CUDA Graph replay. Runtime and preparation require no installed Humming package.
 

@@ -8,85 +8,79 @@
 
 namespace hpc {
 namespace fuse_moe {
-namespace {
 
-constexpr int kExperts = 256, kHidden = 2048, kIntermediate = 512;
+W4A8MoePlan make_w4a8_moe_plan(const W4A8MoeShape &shape) {
+  const auto [num_seq, num_topk, num_experts, hidden_size, intermediate_size] = shape;
+  const int total_num_seq = num_seq * num_topk;
+  const auto gate_up = group_gemm_cp_async::group_gemm_w4a8_plan(
+      total_num_seq, 2 * intermediate_size, hidden_size, /*gate_up=*/true);
+  const auto down = group_gemm_cp_async::group_gemm_w4a8_plan(total_num_seq, hidden_size,
+                                                              intermediate_size, /*gate_up=*/false);
+  const int gate_up_num_tile_n = 2 * intermediate_size / gate_up.tile_n;
+  const int down_num_tile_n = hidden_size / down.tile_n;
 
-struct Workspace {
-  size_t bytes = 0;
-  unsigned char *base;
-  int rows, tasks13, tasks2;
-  bool paired_gateup;
-  group_gemm_cp_async::W4A8GemmPlan plan13, plan2;
-  void *a13, *a2, *y13, *y2;
-  float *as13, *as2;
-  int *row_indices, *topk_pos, *seqlens, *cu_seqlens, *tiles, *cu_tiles;
-  int4 *task_map13, *task_map2;
-
-  void *take(size_t size) {
-    size_t offset = bytes;
-    bytes += (size + 255) / 256 * 256;
-    return base ? base + offset : nullptr;
-  }
-
-  Workspace(void *memory, int m, int topk) : base(static_cast<unsigned char *>(memory)) {
-    rows = m * topk;
-    plan13 = group_gemm_cp_async::group_gemm_w4a8_plan(rows, 2 * kIntermediate, kHidden);
-    plan2 = group_gemm_cp_async::group_gemm_w4a8_plan(rows, kHidden, kIntermediate);
-    paired_gateup = plan13.tile_n >= 256;
-    // The existing count builder produces one shared M-tile prefix for both GEMMs.
-    int active = rows < kExperts ? rows : kExperts;
-    int max_tiles = (rows + active * (plan13.tile_m - 1)) / plan13.tile_m;
-    tasks13 = max_tiles * (2 * kIntermediate / plan13.tile_n);
-    tasks2 = max_tiles * (kHidden / plan2.tile_n);
-    a13 = take(size_t(m) * kHidden);
-    as13 = static_cast<float *>(take(size_t(m) * kHidden / 128 * sizeof(float)));
-    a2 = take(size_t(rows) * kIntermediate);
-    as2 = static_cast<float *>(take(size_t(rows) * kIntermediate / 128 * sizeof(float)));
-    y13 = paired_gateup ? nullptr : take(size_t(rows) * 2 * kIntermediate * 2);
-    y2 = take(size_t(rows) * kHidden * 2);
-    row_indices = static_cast<int *>(take(size_t(rows) * sizeof(int)));
-    topk_pos = static_cast<int *>(take(size_t(rows) * sizeof(int)));
-    seqlens = static_cast<int *>(take(kExperts * sizeof(int)));
-    cu_seqlens = static_cast<int *>(take((kExperts + 1) * sizeof(int)));
-    tiles = static_cast<int *>(take(kExperts * sizeof(int)));
-    cu_tiles = static_cast<int *>(take((kExperts + 1) * sizeof(int)));
-    task_map13 = static_cast<int4 *>(take(size_t(tasks13) * sizeof(int4)));
-    task_map2 = static_cast<int4 *>(take(size_t(tasks2) * sizeof(int4)));
-  }
-};
-
-}  // namespace
-
-size_t fuse_moe_w4a8_workspace_size(int num_seq, int top_k) {
-  return Workspace(nullptr, num_seq, top_k).bytes;
+  // Both GEMMs share the routing tile prefix. Each active expert can add one partial M tile.
+  const int active_experts = total_num_seq < num_experts ? total_num_seq : num_experts;
+  const int max_tile_m = (total_num_seq + active_experts * (gate_up.tile_m - 1)) / gate_up.tile_m;
+  return {total_num_seq,
+          gate_up.tile_m,
+          gate_up_num_tile_n,
+          down_num_tile_n,
+          max_tile_m * gate_up_num_tile_n,
+          max_tile_m * down_num_tile_n,
+          gate_up.tile_n >= 256};
 }
 
-bool fuse_moe_w4a8_async(void *output, const void *x, const void *w13, const uint8_t *s13,
-                         const float *ss13, const void *w2, const uint8_t *s2, const float *ss2,
-                         const int *ids, const float *weights, void *workspace, int num_seq,
-                         int top_k, cudaStream_t stream) {
+bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *gate_up_weight_ptr,
+                         const uint8_t *gate_up_scale_ptr, const float *gate_up_common_scale_ptr,
+                         const void *down_weight_ptr, const uint8_t *down_scale_ptr,
+                         const float *down_common_scale_ptr, const int *topk_ids_ptr,
+                         const float *topk_scale_ptr, const W4A8MoeWorkspace &workspace,
+                         const W4A8MoeShape &shape, const W4A8MoePlan &plan, float swiglu_limit,
+                         cudaStream_t stream) {
+  const auto [num_seq, num_topk, num_experts, hidden_size, intermediate_size] = shape;
   if (num_seq == 0) return true;
-  Workspace w(workspace, num_seq, top_k);
-  w4a8_quantize_async<kHidden, false>(x, w.a13, w.as13, num_seq, stream,
-                                      num_seq > 128 ? w.seqlens : nullptr);
+  const int total_num_seq = plan.total_num_seq;
+
+  w4a8_quantize_async<false>(input_ptr, workspace.gate_up_input, workspace.gate_up_input_scale,
+                             num_seq, hidden_size, stream,
+                             num_seq > 128 ? workspace.seqlens : nullptr, num_experts);
+
   fuse_moe_cp_async::count_and_build_indices_async(
-      ids, w.row_indices, w.topk_pos, w.seqlens, w.cu_seqlens, w.tiles, w.cu_tiles, w.task_map13,
-      w.task_map2, 2 * kIntermediate / w.plan13.tile_n, kHidden / w.plan2.tile_n, w.tasks13,
-      w.tasks2, num_seq, top_k, kExperts, 0, w.plan13.tile_m, stream);
-  bool ok = group_gemm_cp_async::group_gemm_w4a8_async(
-      w.paired_gateup ? w.a2 : w.y13, w.a13, w.as13, w13, s13, ss13, w.row_indices, w.seqlens,
-      w.cu_seqlens, w.task_map13, w.tasks13, num_seq, w.rows, 2 * kIntermediate, kHidden, stream,
-      w.paired_gateup ? w.as2 : nullptr);
-  if (!ok) return false;
-  if (!w.paired_gateup)
-    w4a8_quantize_async<kIntermediate, true>(w.y13, w.a2, w.as2, w.rows, stream);
-  ok = group_gemm_cp_async::group_gemm_w4a8_async(w.y2, w.a2, w.as2, w2, s2, ss2, nullptr,
-                                                  w.seqlens, w.cu_seqlens, w.task_map2, w.tasks2,
-                                                  w.rows, w.rows, kHidden, kIntermediate, stream);
-  if (!ok) return false;
-  reduce_async(output, w.y2, w.topk_pos, weights, nullptr, w.rows, num_seq, kHidden, top_k, false,
-               stream);
+      topk_ids_ptr, workspace.row_indices, workspace.topk_pos, workspace.seqlens,
+      workspace.cu_seqlens, workspace.tiles, workspace.cu_tiles, workspace.gate_up_task_map,
+      workspace.down_task_map, plan.gate_up_num_tile_n, plan.down_num_tile_n,
+      plan.gate_up_task_map_len, plan.down_task_map_len, num_seq, num_topk, num_experts,
+      /*rank_ep=*/0, plan.tile_m, stream);
+
+  void *gate_up_output = plan.fuse_gate_up_quant ? workspace.down_input : workspace.gate_up_output;
+  float *gate_up_output_scale = plan.fuse_gate_up_quant ? workspace.down_input_scale : nullptr;
+  if (!group_gemm_cp_async::group_gemm_w4a8_scatter_async(
+          gate_up_output, workspace.gate_up_input, workspace.gate_up_input_scale,
+          gate_up_weight_ptr, gate_up_scale_ptr, gate_up_common_scale_ptr, workspace.row_indices,
+          workspace.seqlens, workspace.cu_seqlens, workspace.gate_up_task_map,
+          plan.gate_up_task_map_len, num_seq, total_num_seq, 2 * intermediate_size, hidden_size,
+          stream, gate_up_output_scale, swiglu_limit)) {
+    return false;
+  }
+
+  if (!plan.fuse_gate_up_quant) {
+    w4a8_quantize_async<true>(workspace.gate_up_output, workspace.down_input,
+                              workspace.down_input_scale, total_num_seq, intermediate_size, stream,
+                              nullptr, 0, swiglu_limit);
+  }
+
+  if (!group_gemm_cp_async::group_gemm_w4a8_multistage_async(
+          workspace.down_output, workspace.down_input, workspace.down_input_scale, down_weight_ptr,
+          down_scale_ptr, down_common_scale_ptr, workspace.seqlens, workspace.cu_seqlens,
+          workspace.down_task_map, plan.down_task_map_len, total_num_seq, total_num_seq,
+          hidden_size, intermediate_size, stream)) {
+    return false;
+  }
+
+  reduce_async(output_ptr, workspace.down_output, workspace.topk_pos, topk_scale_ptr,
+               /*shared_output_ptr=*/nullptr, total_num_seq, num_seq, hidden_size, num_topk,
+               /*use_pdl=*/false, stream);
   return cudaGetLastError() == cudaSuccess;
 }
 
