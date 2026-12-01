@@ -258,11 +258,15 @@ __global__ void __launch_bounds__(Config::kThreads,
       cutlass::arch::fence_view_async_shared();
     }
     __syncthreads();
-    if constexpr (kTmaRing)
-      prefetch_tma_ring_task(block, 0, kStages);
-    else if constexpr (kTmaInput)
-      load_tma_stages(block, 0, kStages);
   }
+
+  // Routing metadata and grouped input must be visible before the first task or TMA read.
+  cudaGridDependencySynchronize();
+  if constexpr (kTmaRing)
+    prefetch_tma_ring_task(block, 0, kStages);
+  else if constexpr (kTmaInput)
+    load_tma_stages(block, 0, kStages);
+
   while (true) {
     if (block >= task_map_len) break;
     const int4 task = task_map[block];
@@ -534,6 +538,7 @@ __global__ void __launch_bounds__(Config::kThreads,
     }
     if constexpr (kTmaWeight || (kTmaInput && !kTmaRing)) phase ^= 1;
   }
+  cudaTriggerProgrammaticLaunchCompletion();
 }
 
 }  // namespace kernels
@@ -594,11 +599,22 @@ static bool launch_group_gemm_w4a8(void *output, const void *x, const float *x_s
       const int multiplier = kM == 40 ? 6 : (kGather && kM == 16 ? 4 : grid_multiplier(kM));
       const int full_grid = get_sm_count() * multiplier;
       dim3 grid(task_map_len < full_grid ? task_map_len : full_grid);
-      kernel<<<grid, Config::kThreads, shared_bytes, stream>>>(
-          output, x, x_scale, static_cast<const int32_t *>(w4), relative, common_scale, row_indices,
-          seqlens, cu_seqlens, static_cast<const int4 *>(task_map), task_map_len, source_rows, n, k,
-          output_scale, swiglu_limit, tma_a, tma_as);
-      launched = cudaGetLastError() == cudaSuccess;
+      cudaLaunchAttribute attribute{};
+      attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attribute.val.programmaticStreamSerializationAllowed = 1;
+      cudaLaunchConfig_t config{};
+      config.gridDim = grid;
+      config.blockDim = dim3(Config::kThreads);
+      config.dynamicSmemBytes = shared_bytes;
+      config.stream = stream;
+      config.attrs = &attribute;
+      config.numAttrs = 1;
+
+      launched = cudaLaunchKernelEx(
+                     &config, kernel, output, x, x_scale, static_cast<const int32_t *>(w4),
+                     relative, common_scale, row_indices, seqlens, cu_seqlens,
+                     static_cast<const int4 *>(task_map), task_map_len, source_rows, n, k,
+                     output_scale, swiglu_limit, tma_a, tma_as) == cudaSuccess;
     };
     if constexpr (kGather && kM == 40 && kN == 256 && kStages == 5) {
       if (n == 3072 && k == kernels::kW13BulkK && output_rows >= 32768) {

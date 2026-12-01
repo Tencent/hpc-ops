@@ -42,9 +42,11 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
   if (num_seq == 0) return true;
   const int total_num_seq = plan.total_num_seq;
 
-  w4a8_quantize_async<false>(input_ptr, workspace.gate_up_input, workspace.gate_up_input_scale,
-                             num_seq, hidden_size, stream,
-                             num_seq > 128 ? workspace.seqlens : nullptr, num_experts);
+  if (!w4a8_quantize_async<false>(input_ptr, workspace.gate_up_input, workspace.gate_up_input_scale,
+                                  num_seq, hidden_size, stream,
+                                  num_seq > 128 ? workspace.seqlens : nullptr, num_experts)) {
+    return false;
+  }
 
   fuse_moe_cp_async::count_and_build_indices_async(
       topk_ids_ptr, workspace.row_indices, workspace.topk_pos, workspace.seqlens,
@@ -64,10 +66,11 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
     return false;
   }
 
-  if (!plan.fuse_gate_up_quant) {
-    w4a8_quantize_async<true>(workspace.gate_up_output, workspace.down_input,
-                              workspace.down_input_scale, total_num_seq, intermediate_size, stream,
-                              nullptr, 0, swiglu_limit);
+  if (!plan.fuse_gate_up_quant &&
+      !w4a8_quantize_async<true>(workspace.gate_up_output, workspace.down_input,
+                                workspace.down_input_scale, total_num_seq, intermediate_size,
+                                stream, nullptr, 0, swiglu_limit)) {
+    return false;
   }
 
   if (!group_gemm_cp_async::group_gemm_w4a8_multistage_async(
@@ -80,7 +83,7 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
 
   reduce_async(output_ptr, workspace.down_output, workspace.topk_pos, topk_scale_ptr,
                /*shared_output_ptr=*/nullptr, total_num_seq, num_seq, hidden_size, num_topk,
-               /*use_pdl=*/false, stream);
+               /*use_pdl=*/true, stream);
   return cudaGetLastError() == cudaSuccess;
 }
 
