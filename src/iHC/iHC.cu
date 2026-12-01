@@ -19,6 +19,7 @@
 #include "cute/arch/tmem_allocator_sm100.hpp"
 #include "cute/atom/mma_traits_sm100.hpp"
 #include "cutlass/arch/barrier.h"
+#include "cutlass/arch/reg_reconfig.h"
 #endif
 
 namespace hpc {
@@ -956,7 +957,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 #if HPC_TARGET_ARCH == 90
 enum class PostPrePath { Rows, Retained, Cluster, ReloadPostOutput, SharedPostOutput };
 
-// Keep the tuned two-CTA bound for Retained, which can cause a few bytes of spills.
+// Leave Retained's minimum CTA count unspecified. The two-CTA bound makes ptxas
+// increase register use and spill even though the default allocation fits two CTAs.
 template <int kHiddenDim, int kThreadsPerBlock, PostPrePath kPath, int kRowsPerBlock,
           int kClusterBlocks, int kMinBlocksPerSm, bool kUsePDL, bool kFuseRmsNorm,
           bool kCastBfloatForNorm, int kEpilogueThreadsPerRow = kThreadsPerBlock>
@@ -1421,6 +1423,8 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
   constexpr int kHiddenDim = kThreeWarpGroupHiddenDim;
   constexpr int kElementsPerThread = 8;
   constexpr int kChunkSize = kThreadsPerWarpGroup * kElementsPerThread;
+  constexpr int kPostRegisters = 32;
+  constexpr int kProjectionRegisters = 64;
   extern __shared__ __align__(16) unsigned char three_warp_storage[];
   auto& smem = *reinterpret_cast<IhcPostPreThreeWarpGroupStorage*>(three_warp_storage);
   const auto tid = threadIdx.x;
@@ -1430,6 +1434,7 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
   const int64_t row_offset = static_cast<int64_t>(row) * kHiddenDim;
   if constexpr (kUsePDL) cudaGridDependencySynchronize();
   if (wg == 0) {
+    cutlass::arch::warpgroup_reg_dealloc<kPostRegisters>();
     float sq = 0.f;
 #pragma unroll 1
     for (int chunk = 0; chunk < kHiddenDim; chunk += kChunkSize) {
@@ -1462,6 +1467,7 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
     const float sum = warp_reduce_sum_xor(sq);
     if (lane == 0) smem.partial[8][warp] = sum;
   } else {
+    cutlass::arch::warpgroup_reg_alloc<kProjectionRegisters>();
     float acc_dot[4] = {};
 #pragma unroll 1
     for (int chunk = 0; chunk < kHiddenDim; chunk += kChunkSize) {
@@ -1863,6 +1869,9 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
     return cudaSuccess;
   }
   constexpr int kThreads = kHiddenDim == 3072 ? 192 : 256;
+  // Cluster and specialized single-row kernels vectorize the four input gates.
+  const bool post_gates_aligned =
+      reinterpret_cast<uintptr_t>(H_post_in_ptr) % (4 * sizeof(float)) == 0;
 #if HPC_TARGET_ARCH != 90
   constexpr int k6144NonClusterBatchMin = 80;
   constexpr int kRows2BatchMin = 297;
@@ -1902,7 +1911,8 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
                                    : kHiddenDim == 3072 ? (kFuseRmsNorm ? 48 : 72)
                                                         : 149;
       const int mid_batch_max = kHiddenDim == 3072 ? 4 * get_sm_count() : kRows2BatchMin - 1;
-      if (num_batch >= kMidBatchMin && num_batch <= mid_batch_max && weights_aligned32) {
+      if (num_batch >= kMidBatchMin && num_batch <= mid_batch_max && weights_aligned32 &&
+          (kHiddenDim == kernels::kThreeWarpGroupHiddenDim || post_gates_aligned)) {
         constexpr int kMidBatchThreads = 384;
         cudaLaunchConfig_t mid_batch_config{};
         mid_batch_config.gridDim = dim3(num_batch);
@@ -1977,8 +1987,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
                               hc_eps, magnitude, rms_weight_ptr, rms_eps);
   };
 
-  // Cluster and specialized single-row kernels vectorize the four input gates.
-  if (reinterpret_cast<uintptr_t>(H_post_in_ptr) % (4 * sizeof(float)) != 0) {
+  if (!post_gates_aligned) {
     return launch.template operator()<kThreads>();
   }
   const int sm_count = get_sm_count();
@@ -2039,7 +2048,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
     if (waves == 5 && kFuseRmsNorm && kCastBfloatForNorm) {
       return launch.template operator()<kThreads, PostPrePath::Rows, 2>();
     }
-    return launch.template operator()<kHiddenThreads / 2, PostPrePath::Retained, 1, 1, 2>();
+    return launch.template operator()<kHiddenThreads / 2, PostPrePath::Retained>();
   } else {
     static_assert(kHiddenDim == 3072);
     if (waves <= 4 || waves == 8 || (kFuseRmsNorm && waves >= 11 && waves <= 13)) {
@@ -2055,11 +2064,11 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
     if (waves == 9 || num_batch >= 3072) {
       return launch.template operator()<kHiddenThreads>();
     }
-    return launch.template operator()<kHiddenThreads / 2, PostPrePath::Retained, 1, 1, 2>();
+    return launch.template operator()<kHiddenThreads / 2, PostPrePath::Retained>();
   }
 #else
   if constexpr (kHiddenDim == 6144) {
-    if (num_batch < k6144NonClusterBatchMin) {
+    if (num_batch < k6144NonClusterBatchMin && post_gates_aligned) {
       constexpr int kBlocks = kernels::ihc_post_pre_num_blocks(kHiddenDim);
       constexpr int kClusterThreads = kHiddenDim / (kBlocks * kElementsPerThread);
       config.gridDim = dim3(num_batch * kBlocks);
@@ -2074,7 +2083,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
                                 H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
                                 norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
     }
-    if (num_batch < kRows2BatchMin) {
+    if (num_batch < kRows2BatchMin && post_gates_aligned) {
       constexpr int kRetainedThreads = kHiddenDim / kElementsPerThread;
       config.gridDim = dim3(num_batch);
       config.blockDim = dim3(kRetainedThreads);
@@ -2109,7 +2118,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
     static_assert(kHiddenDim == 4096 || kHiddenDim == 3072, "supported hidden dimensions");
     constexpr int kClusterBlocks = kernels::ihc_post_pre_num_blocks(kHiddenDim);
     constexpr int kClusterThreads = kHiddenDim / (kClusterBlocks * kElementsPerThread);
-    if (num_batch <= 128) {
+    if (num_batch <= 128 && post_gates_aligned) {
       config.gridDim = dim3(num_batch * kClusterBlocks);
       config.blockDim = dim3(kClusterThreads);
       auto& cattr = attrs[config.numAttrs++];

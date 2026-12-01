@@ -51,75 +51,74 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     return;
   }
 
-  const int iwarp = threadIdx.x / kWarpSize;
-  const int ilane = threadIdx.x % kWarpSize;
-  const int k_start = split_idx * kBlockK;
+  const int tid = threadIdx.x;
+  const int warp = tid / kWarpSize;
+  const int lane = tid % kWarpSize;
+  const int split_start = split_idx * kBlockK;
 
   float acc_sqsum = 0.f;
   float acc_dot[kProjRows];
 #pragma unroll
-  for (int c = 0; c < kProjRows; ++c) {
-    acc_dot[c] = 0.f;
+  for (int proj = 0; proj < kProjRows; ++proj) {
+    acc_dot[proj] = 0.f;
   }
 
   const __nv_bfloat16* x_row = x_ptr + static_cast<int64_t>(token_idx) * kHCDim;
 
 #pragma unroll
   for (int iter = 0; iter < kBlockK / kPerIter; ++iter) {
-    const int iflat = k_start + iter * kPerIter + threadIdx.x * kElementsPerThread;
+    const int flat = split_start + iter * kPerIter + tid * kElementsPerThread;
 
-    auto reg_x = to<float>(load<__nv_bfloat16, kElementsPerThread>(x_row + iflat));
-    const auto* x2 = reinterpret_cast<const float2*>(&reg_x[0]);
+    auto reg_x = to<float>(load<__nv_bfloat16, kElementsPerThread>(x_row + flat));
+    const auto* input_pairs = reinterpret_cast<const float2*>(&reg_x[0]);
 
 #pragma unroll
-    for (int j = 0; j < kElementsPerThread / 2; ++j) {
-      acc_sqsum += x2[j].x * x2[j].x;
-      acc_sqsum += x2[j].y * x2[j].y;
+    for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
+      acc_sqsum += input_pairs[pair].x * input_pairs[pair].x;
+      acc_sqsum += input_pairs[pair].y * input_pairs[pair].y;
     }
 
 #pragma unroll
-    for (int c = 0; c < kProjRows; ++c) {
+    for (int proj = 0; proj < kProjRows; ++proj) {
       constexpr int kHalf = kElementsPerThread / 2;
-      const float* w_row_ptr = w_ptr + c * kHCDim + iflat;
+      const float* w_row_ptr = w_ptr + proj * kHCDim + flat;
       vec_t<float, kElementsPerThread> reg_w;
       *reinterpret_cast<vec_t<float, kHalf>*>(&reg_w[0]) = load<float, kHalf>(w_row_ptr);
       *reinterpret_cast<vec_t<float, kHalf>*>(&reg_w[kHalf]) =
           load<float, kHalf>(w_row_ptr + kHalf);
 
-      const auto* w2 = reinterpret_cast<const float2*>(&reg_w[0]);
+      const auto* weight_pairs = reinterpret_cast<const float2*>(&reg_w[0]);
 #pragma unroll
-      for (int j = 0; j < kElementsPerThread / 2; ++j) {
-        acc_dot[c] += x2[j].x * w2[j].x;
-        acc_dot[c] += x2[j].y * w2[j].y;
+      for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
+        acc_dot[proj] += input_pairs[pair].x * weight_pairs[pair].x;
+        acc_dot[proj] += input_pairs[pair].y * weight_pairs[pair].y;
       }
     }
   }
 
   __shared__ float smem[kProjRows + 1][kWarpsPerBlock];
 #pragma unroll
-  for (int c = 0; c < kProjRows; ++c) {
-    const float v = warp_reduce_sum_xor(acc_dot[c]);
-    if (ilane == 0) {
-      smem[c][iwarp] = v;
+  for (int proj = 0; proj < kProjRows; ++proj) {
+    const float warp_dot = warp_reduce_sum_xor(acc_dot[proj]);
+    if (lane == 0) {
+      smem[proj][warp] = warp_dot;
     }
   }
-  {
-    const float v = warp_reduce_sum_xor(acc_sqsum);
-    if (ilane == 0) {
-      smem[kProjRows][iwarp] = v;
-    }
+  const float warp_sqsum = warp_reduce_sum_xor(acc_sqsum);
+  if (lane == 0) {
+    smem[kProjRows][warp] = warp_sqsum;
   }
   __syncthreads();
 
   float* slot = partial_ptr + (static_cast<int64_t>(token_idx) * kNumSplits + split_idx) * kStride;
-  if (threadIdx.x < kProjRows + 1) {
+  if (tid < kProjRows + 1) {
     float sum = 0.f;
 #pragma unroll
-    for (int w = 0; w < kWarpsPerBlock; ++w) {
-      sum += smem[threadIdx.x][w];
+    for (int warp_idx = 0; warp_idx < kWarpsPerBlock; ++warp_idx) {
+      sum += smem[tid][warp_idx];
     }
     // Slot is [sqrsum, mix...]; smem holds [mix..., sqrsum].
-    const int out_idx = (threadIdx.x == kProjRows) ? 0 : static_cast<int>(threadIdx.x) + 1;
+    const int out_idx = tid == kProjRows ? 0 : tid + 1;
     slot[out_idx] = sum;
   }
 
@@ -166,28 +165,30 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   __shared__ float smem_reduced[kProjRows + 1];
   __shared__ float smem_H_pre[kHCMult];
 
+  const int tid = threadIdx.x;
   const float* slots = partial_ptr + static_cast<int64_t>(token_idx) * kNumSplits * kStride;
-  if (threadIdx.x < kProjRows + 1) {
+  if (tid < kProjRows + 1) {
     float sum = 0.f;
-    for (int s = 0; s < kNumSplits; ++s) {
-      sum += slots[s * kStride + threadIdx.x];
+    for (int split_idx = 0; split_idx < kNumSplits; ++split_idx) {
+      sum += slots[split_idx * kStride + tid];
     }
-    smem_reduced[threadIdx.x] = sum;
+    smem_reduced[tid] = sum;
   }
   __syncthreads();
 
   const float rms_scale = rsqrtf_ftz(smem_reduced[0] * kInvHCDim + norm_eps);
-  if (threadIdx.x < kHCMult) {
-    const int i = threadIdx.x;
-    const float mixes_pre = smem_reduced[1 + i] * rms_scale;
-    smem_H_pre[i] = sigmoid(hc_scale_ptr[0] * mixes_pre + hc_base_ptr[i]) + hc_eps;
+  if (tid < kHCMult) {
+    const int channel = tid;
+    const float mixes_pre = smem_reduced[1 + channel] * rms_scale;
+    smem_H_pre[channel] = sigmoid(hc_scale_ptr[0] * mixes_pre + hc_base_ptr[channel]) + hc_eps;
 
     if constexpr (kHasPost) {
       // Only slice 0 writes post gates to avoid duplicate stores.
       if (blockIdx.y == 0) {
-        const float mixes_post = smem_reduced[1 + kHCMult + i] * rms_scale;
-        output_H_post_ptr[static_cast<int64_t>(token_idx) * kHCMult + i] =
-            magnitude * sigmoid(hc_scale_ptr[1] * mixes_post + hc_base_ptr[kHCMult + i]) + hc_eps;
+        const float mixes_post = smem_reduced[1 + kHCMult + channel] * rms_scale;
+        output_H_post_ptr[static_cast<int64_t>(token_idx) * kHCMult + channel] =
+            magnitude * sigmoid(hc_scale_ptr[1] * mixes_post + hc_base_ptr[kHCMult + channel]) +
+            hc_eps;
       }
     }
   }
@@ -195,31 +196,32 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 
   float reg_H_pre[kHCMult];
 #pragma unroll
-  for (int i = 0; i < kHCMult; ++i) {
-    reg_H_pre[i] = smem_H_pre[i];
+  for (int channel = 0; channel < kHCMult; ++channel) {
+    reg_H_pre[channel] = smem_H_pre[channel];
   }
 
   const __nv_bfloat16* x_row = x_ptr + static_cast<int64_t>(token_idx) * kHCDim;
   __nv_bfloat16* y_row = output_y_ptr + static_cast<int64_t>(token_idx) * kHiddenDim;
-  const int icol = blockIdx.y * kBlockD + threadIdx.x * kElementsPerThread;
+  const int col = blockIdx.y * kBlockD + tid * kElementsPerThread;
 
   vec_t<float, kElementsPerThread> acc;
 #pragma unroll
-  for (int j = 0; j < kElementsPerThread; ++j) {
-    acc[j] = 0.f;
+  for (int elem = 0; elem < kElementsPerThread; ++elem) {
+    acc[elem] = 0.f;
   }
 
 #pragma unroll
-  for (int i = 0; i < kHCMult; ++i) {
-    auto reg_x = to<float>(load<__nv_bfloat16, kElementsPerThread>(x_row + i * kHiddenDim + icol));
+  for (int channel = 0; channel < kHCMult; ++channel) {
+    auto reg_x =
+        to<float>(load<__nv_bfloat16, kElementsPerThread>(x_row + channel * kHiddenDim + col));
 #pragma unroll
-    for (int j = 0; j < kElementsPerThread; ++j) {
-      acc[j] += reg_H_pre[i] * reg_x[j];
+    for (int elem = 0; elem < kElementsPerThread; ++elem) {
+      acc[elem] += reg_H_pre[channel] * reg_x[elem];
     }
   }
 
   if constexpr (!kFuseRmsNorm) {
-    store<__nv_bfloat16, kElementsPerThread>(y_row + icol, to<__nv_bfloat16>(acc));
+    store<__nv_bfloat16, kElementsPerThread>(y_row + col, to<__nv_bfloat16>(acc));
   } else {
     // BF16 rounding before squaring matches the unfused path.
     float y_sqsum = 0.f;
@@ -228,30 +230,33 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
       acc = to<float>(acc_bf);
     }
 #pragma unroll
-    for (int j = 0; j < kElementsPerThread; ++j) {
-      y_sqsum += acc[j] * acc[j];
+    for (int elem = 0; elem < kElementsPerThread; ++elem) {
+      y_sqsum += acc[elem] * acc[elem];
     }
 
     __shared__ float smem_sqsum[kWarpsPerBlock];
     const float warp_sum = warp_reduce_sum_xor(y_sqsum);
-    if (threadIdx.x % kWarpSize == 0) {
-      smem_sqsum[threadIdx.x / kWarpSize] = warp_sum;
+    const int warp = tid / kWarpSize;
+    const int lane = tid % kWarpSize;
+    if (lane == 0) {
+      smem_sqsum[warp] = warp_sum;
     }
     __syncthreads();
 
     float total = 0.f;
 #pragma unroll
-    for (int w = 0; w < kWarpsPerBlock; ++w) {
-      total += smem_sqsum[w];
+    for (int warp_idx = 0; warp_idx < kWarpsPerBlock; ++warp_idx) {
+      total += smem_sqsum[warp_idx];
     }
     const float y_scale = rsqrtf_ftz(total * kInvHiddenDim + rms_eps);
 
-    const auto reg_g = to<float>(load<__nv_bfloat16, kElementsPerThread>(rms_weight_ptr + icol));
+    const auto rms_weights =
+        to<float>(load<__nv_bfloat16, kElementsPerThread>(rms_weight_ptr + col));
 #pragma unroll
-    for (int j = 0; j < kElementsPerThread; ++j) {
-      acc[j] = acc[j] * y_scale * reg_g[j];
+    for (int elem = 0; elem < kElementsPerThread; ++elem) {
+      acc[elem] = acc[elem] * y_scale * rms_weights[elem];
     }
-    store<__nv_bfloat16, kElementsPerThread>(y_row + icol, to<__nv_bfloat16>(acc));
+    store<__nv_bfloat16, kElementsPerThread>(y_row + col, to<__nv_bfloat16>(acc));
   }
 
   if constexpr (kUsePDL) {
@@ -337,11 +342,13 @@ static int head_splitk_token_threshold(int hidden_dim, bool fuse_rms_norm) {
 
 template <int kHiddenDim, int kBlockK, bool kFuseRmsNorm = false, bool kCastBfloatForNorm = false,
           bool kHasPost = true>
-cudaError_t launch_splitk(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
-                          const __nv_bfloat16* x_ptr, const float* w_ptr, const float* hc_scale_ptr,
-                          const float* hc_base_ptr, int num_batch, float norm_eps, float hc_eps,
-                          float magnitude, float* scratch_ptr, cudaStream_t stream, bool use_pdl,
-                          const __nv_bfloat16* rms_weight_ptr = nullptr, float rms_eps = 0.f) {
+static cudaError_t launch_splitk(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
+                                 const __nv_bfloat16* x_ptr, const float* w_ptr,
+                                 const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch,
+                                 float norm_eps, float hc_eps, float magnitude, float* scratch_ptr,
+                                 cudaStream_t stream, bool use_pdl,
+                                 const __nv_bfloat16* rms_weight_ptr = nullptr,
+                                 float rms_eps = 0.f) {
   if (num_batch == 0) {
     return cudaSuccess;
   }
@@ -405,12 +412,13 @@ cudaError_t launch_splitk(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
 }
 
 template <int kHiddenDim, bool kFuseRmsNorm, bool kCastBfloatForNorm, bool kHasPost = true>
-cudaError_t launch_splitk_by_block_k(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
-                                     const __nv_bfloat16* x_ptr, const float* w_ptr,
-                                     const float* hc_scale_ptr, const float* hc_base_ptr,
-                                     int num_batch, float norm_eps, float hc_eps, float magnitude,
-                                     float* scratch_ptr, cudaStream_t stream, bool use_pdl,
-                                     const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
+static cudaError_t launch_splitk_by_block_k(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
+                                            const __nv_bfloat16* x_ptr, const float* w_ptr,
+                                            const float* hc_scale_ptr, const float* hc_base_ptr,
+                                            int num_batch, float norm_eps, float hc_eps,
+                                            float magnitude, float* scratch_ptr,
+                                            cudaStream_t stream, bool use_pdl,
+                                            const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
   auto launch = [&](auto block_k_tag) {
     return launch_splitk<kHiddenDim, decltype(block_k_tag)::value, kFuseRmsNorm, kCastBfloatForNorm,
                          kHasPost>(output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr,
