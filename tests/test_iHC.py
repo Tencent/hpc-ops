@@ -591,3 +591,27 @@ def test_fuse_ihc_splitk_invalid_mode(op):
         args = (*make_head_inputs(1, 4096), RMS_EPS, HC_EPS)
     with pytest.raises(RuntimeError, match="splitk_mode must be"):
         fn(*args, splitk_mode=3)
+
+
+def test_fuse_ihc_empty_batch():
+    hidden_dim = 4096
+    residual, weights, hc_scale, hc_base = make_pre_inputs(0, hidden_dim)
+    xa = residual.new_empty((0, hidden_dim))
+    h_post = hc_scale.new_empty((0, HC_MULT))
+
+    pre_y, pre_h_post = hpc.fuse_ihc_pre(
+        residual, weights, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE
+    )
+    assert pre_y.shape == xa.shape
+    assert pre_h_post.shape == h_post.shape
+    assert hpc.fuse_ihc_post(xa, residual, h_post).shape == residual.shape
+
+    post_pre_residual, post_pre_hidden, h_post_out = hpc.fuse_ihc_post_pre(
+        xa, residual, h_post, weights, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE
+    )
+    assert post_pre_residual.shape == residual.shape
+    assert post_pre_hidden.shape == xa.shape
+    assert h_post_out.shape == h_post.shape
+
+    head_inputs = make_head_inputs(0, hidden_dim)
+    assert hpc.fuse_ihc_head(*head_inputs, RMS_EPS, HC_EPS).shape == xa.shape

@@ -1680,11 +1680,12 @@ constexpr PreConfig sm100_config(int num_batch, int hidden_dim, bool has_post, b
 
 template <int kHiddenDim, int kRowsPerBlock, bool kHasPost, bool kFuseRmsNorm,
           bool kCastBfloatForNorm, int kThreads = 256>
-void launch_pre_head_rows(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
-                          const __nv_bfloat16* x_ptr, const float* w_ptr, const float* hc_scale_ptr,
-                          const float* hc_base_ptr, int num_batch, float norm_eps, float hc_eps,
-                          float magnitude, const __nv_bfloat16* rms_weight_ptr, float rms_eps,
-                          cudaStream_t stream, bool use_pdl) {
+cudaError_t launch_pre_head_rows(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
+                                 const __nv_bfloat16* x_ptr, const float* w_ptr,
+                                 const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch,
+                                 float norm_eps, float hc_eps, float magnitude,
+                                 const __nv_bfloat16* rms_weight_ptr, float rms_eps,
+                                 cudaStream_t stream, bool use_pdl) {
   const int num_block = (num_batch + kRowsPerBlock - 1) / kRowsPerBlock;
   auto launch = [&](auto pdl_tag) {
     constexpr bool kUsePDL = decltype(pdl_tag)::value;
@@ -1703,27 +1704,27 @@ void launch_pre_head_rows(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
       config.attrs = attr;
       config.numAttrs = 1;
     }
-    cudaLaunchKernelEx(&config, kernel, output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr,
-                       hc_base_ptr, num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr,
-                       rms_eps);
+    return cudaLaunchKernelEx(&config, kernel, output_y_ptr, output_H_post_ptr, x_ptr, w_ptr,
+                              hc_scale_ptr, hc_base_ptr, num_batch, norm_eps, hc_eps, magnitude,
+                              rms_weight_ptr, rms_eps);
   };
-  if (use_pdl) {
-    launch(std::true_type{});
-  } else {
-    launch(std::false_type{});
-  }
+  return use_pdl ? launch(std::true_type{}) : launch(std::false_type{});
 }
 
 template <int kHiddenDim, bool kHasPost, bool kFuseRmsNorm, bool kCastBfloatForNorm>
-void launch_pre_head(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
-                     const __nv_bfloat16* x_ptr, const float* w_ptr, const float* hc_scale_ptr,
-                     const float* hc_base_ptr, int num_batch, float norm_eps, float hc_eps,
-                     float magnitude, const __nv_bfloat16* rms_weight_ptr, float rms_eps,
-                     cudaStream_t stream, bool use_pdl) {
+cudaError_t launch_pre_head(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
+                            const __nv_bfloat16* x_ptr, const float* w_ptr,
+                            const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch,
+                            float norm_eps, float hc_eps, float magnitude,
+                            const __nv_bfloat16* rms_weight_ptr, float rms_eps, cudaStream_t stream,
+                            bool use_pdl) {
+  if (num_batch == 0) {
+    return cudaSuccess;
+  }
   constexpr int kRowThreads = kHiddenDim == 3072 ? 128 : 256;
   auto launch = [&](auto rows_tag, auto threads_tag) {
-    launch_pre_head_rows<kHiddenDim, decltype(rows_tag)::value, kHasPost, kFuseRmsNorm,
-                         kCastBfloatForNorm, decltype(threads_tag)::value>(
+    return launch_pre_head_rows<kHiddenDim, decltype(rows_tag)::value, kHasPost, kFuseRmsNorm,
+                                kCastBfloatForNorm, decltype(threads_tag)::value>(
         output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
         norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps, stream, use_pdl);
   };
@@ -1733,49 +1734,38 @@ void launch_pre_head(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
     const PreConfig cfg = pre_config(num_batch, kHiddenDim);
     if constexpr (kHiddenDim == 6144) {
       if (cfg.rows == 2 && cfg.threads == 256) {
-        launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
-        return;
+        return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
       }
       if (cfg.rows == 4 && cfg.threads == 384) {
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 384>{});
-        return;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 384>{});
       }
       if (cfg.rows == 6 && cfg.threads == 256) {
-        launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 256>{});
-        return;
+        return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 256>{});
       }
       if (cfg.rows == 4 && cfg.threads == 256) {
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
-        return;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
       }
       if (cfg.rows == 8 && cfg.threads == 192) {
-        launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 192>{});
-        return;
+        return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 192>{});
       }
       if (cfg.rows == 6 && cfg.threads == 192) {
-        launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 192>{});
-        return;
+        return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 192>{});
       }
       if (cfg.rows == 8 && cfg.threads == 128) {
-        launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
-        return;
+        return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
       }
     } else if constexpr (kHiddenDim == 4096) {
       if (cfg.rows == 2 && cfg.threads == 256) {
-        launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
-        return;
+        return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
       }
       if (cfg.rows == 4 && cfg.threads == 256) {
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
-        return;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
       }
       if (cfg.rows == 8 && cfg.threads == 128) {
-        launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
-        return;
+        return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
       }
       if (cfg.rows == 6 && cfg.threads == 128) {
-        launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 128>{});
-        return;
+        return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 128>{});
       }
     }
   }
@@ -1783,119 +1773,96 @@ void launch_pre_head(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
   if constexpr (kHasPost) {
     switch (pre_rows_per_block(num_batch, kFuseRmsNorm)) {
       case 1:
-        launch(std::integral_constant<int, 1>{}, std::integral_constant<int, kRowThreads>{});
-        break;
+        return launch(std::integral_constant<int, 1>{}, std::integral_constant<int, kRowThreads>{});
       case 2:
-        launch(std::integral_constant<int, 2>{}, std::integral_constant<int, kRowThreads>{});
-        break;
+        return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, kRowThreads>{});
       default:
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, kRowThreads>{});
-        break;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, kRowThreads>{});
     }
   } else {
     switch (head_rows_per_block(num_batch, kHiddenDim)) {
       case 1:
-        launch(std::integral_constant<int, 1>{}, std::integral_constant<int, kRowThreads>{});
-        break;
+        return launch(std::integral_constant<int, 1>{}, std::integral_constant<int, kRowThreads>{});
       case 2:
-        launch(std::integral_constant<int, 2>{}, std::integral_constant<int, kRowThreads>{});
-        break;
+        return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, kRowThreads>{});
       default:
         if constexpr (kHiddenDim == 6144) {
-          launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
+          return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
         }
-        break;
+        return cudaErrorInvalidValue;
     }
   }
 #else
   const PreConfig cfg = sm100_config(num_batch, kHiddenDim, kHasPost, kFuseRmsNorm, get_sm_count());
   if constexpr (kHiddenDim == 6144) {
     if (cfg.rows == 1 && cfg.threads == 768) {
-      launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 768>{});
-      return;
+      return launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 768>{});
     }
     if (cfg.rows == 2 && cfg.threads == 384) {
-      launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 384>{});
-      return;
+      return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 384>{});
     }
     if constexpr (kHasPost) {
       if (cfg.rows == 4 && cfg.threads == 384) {
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 384>{});
-        return;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 384>{});
       }
       if (cfg.rows == 4 && cfg.threads == 128) {
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 128>{});
-        return;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 128>{});
       }
     }
     if (cfg.rows == 4 && cfg.threads == 256) {
-      launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
-      return;
+      return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
     }
     if constexpr (!kHasPost) {
       if (cfg.rows == 4 && cfg.threads == 192) {
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 192>{});
-        return;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 192>{});
       }
     }
   } else if constexpr (kHiddenDim == 3072) {
     if (cfg.rows == 1 && cfg.threads == 384) {
-      launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 384>{});
-      return;
+      return launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 384>{});
     }
     if (cfg.rows == 2 && cfg.threads == 384) {
-      launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 384>{});
-      return;
+      return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 384>{});
     }
     if constexpr (kHasPost) {
       if (cfg.rows == 4 && cfg.threads == 192) {
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 192>{});
-        return;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 192>{});
       }
     } else {
       if (cfg.rows == 2 && cfg.threads == 192) {
-        launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 192>{});
-        return;
+        return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 192>{});
       }
     }
     if (cfg.rows == 4 && cfg.threads == 128) {
-      launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 128>{});
-      return;
+      return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 128>{});
     }
   } else if constexpr (kHiddenDim == 4096) {
     if (cfg.rows == 1 && cfg.threads == 512) {
-      launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 512>{});
-      return;
+      return launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 512>{});
     }
     if (cfg.rows == 2 && cfg.threads == 512) {
-      launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 512>{});
-      return;
+      return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 512>{});
     }
     if (cfg.rows == 2 && cfg.threads == 256) {
-      launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
-      return;
+      return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
     }
     if constexpr (kHasPost) {
       if (cfg.rows == 4 && cfg.threads == 256) {
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
-        return;
+        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
       }
     } else {
       if (cfg.rows == 1 && cfg.threads == 256) {
-        launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 256>{});
-        return;
+        return launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 256>{});
       }
       if (cfg.rows == 2 && cfg.threads == 128) {
-        launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 128>{});
-        return;
+        return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 128>{});
       }
     }
     if (cfg.rows == 4 && cfg.threads == 128) {
-      launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 128>{});
-      return;
+      return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 128>{});
     }
   }
-  launch(std::integral_constant<int, 1>{}, std::integral_constant<int, kRowThreads>{});
+  return launch(std::integral_constant<int, 1>{}, std::integral_constant<int, kRowThreads>{});
 #endif  // HPC_TARGET_ARCH == 90
 }
 
@@ -1907,6 +1874,9 @@ cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream, __nv_bf
                                      const float* hc_scale_ptr, const float* hc_base_ptr,
                                      float norm_eps, float hc_eps, float magnitude,
                                      const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
+  if (num_batch == 0) {
+    return cudaSuccess;
+  }
   constexpr int kThreads = kHiddenDim == 3072 ? 192 : 256;
 #if HPC_TARGET_ARCH != 90
   constexpr int k6144NonClusterBatchMin = 80;
@@ -1988,9 +1958,6 @@ cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream, __nv_bf
     attrs[config.numAttrs++].val.programmaticStreamSerializationAllowed = 1;
   }
 #if HPC_TARGET_ARCH == 90
-  if (num_batch == 0) {
-    return cudaSuccess;
-  }
   using kernels::PostPrePath;
   // Zero leaves the minimum blocks per SM unspecified for ptxas.
   auto launch = [&]<int kBlockThreads, PostPrePath kPath = PostPrePath::Rows, int kRowsPerBlock = 1,
@@ -2206,29 +2173,26 @@ cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream, __nv_bf
 }
 
 template <int kHiddenDim, bool kFuseRmsNorm, bool kCastBfloatForNorm>
-void launch_post_pre(__nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr, float* H_post_out_ptr,
-                     const __nv_bfloat16* xa_ptr, const __nv_bfloat16* residual_ptr,
-                     const float* H_post_in_ptr, const float* w_ptr, const float* hc_scale_ptr,
-                     const float* hc_base_ptr, int num_batch, float norm_eps, float hc_eps,
-                     float magnitude, const __nv_bfloat16* rms_weight_ptr, float rms_eps,
-                     cudaStream_t stream, bool use_pdl) {
+cudaError_t launch_post_pre(__nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr, float* H_post_out_ptr,
+                            const __nv_bfloat16* xa_ptr, const __nv_bfloat16* residual_ptr,
+                            const float* H_post_in_ptr, const float* w_ptr,
+                            const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch,
+                            float norm_eps, float hc_eps, float magnitude,
+                            const __nv_bfloat16* rms_weight_ptr, float rms_eps, cudaStream_t stream,
+                            bool use_pdl) {
   auto launch = [&](auto pdl_tag) {
     constexpr bool kUsePDL = decltype(pdl_tag)::value;
-    launch_fuse_ihc_post_pre<kHiddenDim, kFuseRmsNorm, kCastBfloatForNorm, kUsePDL>(
+    return launch_fuse_ihc_post_pre<kHiddenDim, kFuseRmsNorm, kCastBfloatForNorm, kUsePDL>(
         num_batch, stream, y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr,
         hc_scale_ptr, hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
   };
-  if (use_pdl) {
-    launch(std::true_type{});
-  } else {
-    launch(std::false_type{});
-  }
+  return use_pdl ? launch(std::true_type{}) : launch(std::false_type{});
 }
 
 template <int kHiddenDim, int kThreads>
-void launch_post_shape(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr,
-                       const __nv_bfloat16* residual_ptr, const float* H_post_ptr, int num_batch,
-                       int block_per_row, cudaStream_t stream, bool use_pdl) {
+cudaError_t launch_post_shape(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr,
+                              const __nv_bfloat16* residual_ptr, const float* H_post_ptr,
+                              int num_batch, int block_per_row, cudaStream_t stream, bool use_pdl) {
   dim3 block(kThreads);
   dim3 grid(num_batch, block_per_row, 1);
 
@@ -2248,13 +2212,9 @@ void launch_post_shape(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr,
       config.attrs = attr;
       config.numAttrs = 1;
     }
-    cudaLaunchKernelEx(&config, kernel, output_ptr, x_ptr, residual_ptr, H_post_ptr);
+    return cudaLaunchKernelEx(&config, kernel, output_ptr, x_ptr, residual_ptr, H_post_ptr);
   };
-  if (use_pdl) {
-    launch(std::true_type{});
-  } else {
-    launch(std::false_type{});
-  }
+  return use_pdl ? launch(std::true_type{}) : launch(std::false_type{});
 }
 
 struct PostConfig {
@@ -2275,155 +2235,163 @@ constexpr PostConfig post_config(int num_batch, int hidden_dim) {
 }
 
 template <int kHiddenDim>
-void launch_post(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr,
-                 const __nv_bfloat16* residual_ptr, const float* H_post_ptr, int num_batch,
-                 cudaStream_t stream, bool use_pdl) {
+cudaError_t launch_post(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr,
+                        const __nv_bfloat16* residual_ptr, const float* H_post_ptr, int num_batch,
+                        cudaStream_t stream, bool use_pdl) {
+  if (num_batch == 0) {
+    return cudaSuccess;
+  }
   const PostConfig cfg = post_config(num_batch, kHiddenDim);
 
   auto go = [&](auto threads_tag) {
-    launch_post_shape<kHiddenDim, decltype(threads_tag)::value>(
+    return launch_post_shape<kHiddenDim, decltype(threads_tag)::value>(
         output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, cfg.splits, stream, use_pdl);
   };
 
   if constexpr (kHiddenDim == 4096) {
     if (cfg.threads == 256) {
-      go(std::integral_constant<int, 256>{});
-      return;
+      return go(std::integral_constant<int, 256>{});
     }
   }
-  go(std::integral_constant<int, kPostThreadsPerBlock>{});
+  return go(std::integral_constant<int, kPostThreadsPerBlock>{});
 }
 
 }  // namespace
 
-void fuse_ihc_pre_async(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
-                        const __nv_bfloat16* x_ptr, const float* w_ptr, const float* hc_scale_ptr,
-                        const float* hc_base_ptr, int num_batch, int hc_mult, int hidden_dim,
-                        float norm_eps, float hc_eps, float magnitude, cudaStream_t stream,
-                        const __nv_bfloat16* rms_weight_ptr, float rms_eps,
-                        bool cast_bfloat_for_norm, bool use_pdl) {
+cudaError_t fuse_ihc_pre_async(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
+                               const __nv_bfloat16* x_ptr, const float* w_ptr,
+                               const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch,
+                               int hc_mult, int hidden_dim, float norm_eps, float hc_eps,
+                               float magnitude, cudaStream_t stream,
+                               const __nv_bfloat16* rms_weight_ptr, float rms_eps,
+                               bool cast_bfloat_for_norm, bool use_pdl) {
   if (hc_mult != 4) {
-    return;
+    return cudaErrorInvalidValue;
   }
   auto by_hidden = [&](auto hidden_tag) {
     constexpr int kHidden = decltype(hidden_tag)::value;
     if (rms_weight_ptr == nullptr) {
-      launch_pre_head<kHidden, true, false, false>(
+      return launch_pre_head<kHidden, true, false, false>(
           output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
           norm_eps, hc_eps, magnitude, nullptr, 0.f, stream, use_pdl);
     } else if (cast_bfloat_for_norm) {
-      launch_pre_head<kHidden, true, true, true>(
+      return launch_pre_head<kHidden, true, true, true>(
           output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
           norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps, stream, use_pdl);
     } else {
-      launch_pre_head<kHidden, true, true, false>(
+      return launch_pre_head<kHidden, true, true, false>(
           output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
           norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps, stream, use_pdl);
     }
   };
 
   if (hidden_dim == 6144) {
-    by_hidden(std::integral_constant<int, 6144>{});
+    return by_hidden(std::integral_constant<int, 6144>{});
   } else if (hidden_dim == 4096) {
-    by_hidden(std::integral_constant<int, 4096>{});
+    return by_hidden(std::integral_constant<int, 4096>{});
   } else if (hidden_dim == 3072) {
-    by_hidden(std::integral_constant<int, 3072>{});
+    return by_hidden(std::integral_constant<int, 3072>{});
   } else {
-    return;
+    return cudaErrorInvalidValue;
   }
 }
 
-void fuse_ihc_post_pre_async(__nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr, float* H_post_out_ptr,
-                             const __nv_bfloat16* xa_ptr, const __nv_bfloat16* residual_ptr,
-                             const float* H_post_in_ptr, const float* w_ptr,
-                             const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch,
-                             int hc_mult, int hidden_dim, float norm_eps, float hc_eps,
-                             float magnitude, cudaStream_t stream,
-                             const __nv_bfloat16* rms_weight_ptr, float rms_eps,
-                             bool cast_bfloat_for_norm, bool use_pdl) {
+cudaError_t fuse_ihc_post_pre_async(__nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr,
+                                    float* H_post_out_ptr, const __nv_bfloat16* xa_ptr,
+                                    const __nv_bfloat16* residual_ptr, const float* H_post_in_ptr,
+                                    const float* w_ptr, const float* hc_scale_ptr,
+                                    const float* hc_base_ptr, int num_batch, int hc_mult,
+                                    int hidden_dim, float norm_eps, float hc_eps, float magnitude,
+                                    cudaStream_t stream, const __nv_bfloat16* rms_weight_ptr,
+                                    float rms_eps, bool cast_bfloat_for_norm, bool use_pdl) {
   if (hc_mult != 4) {
-    return;
+    return cudaErrorInvalidValue;
   }
   auto by_hidden = [&](auto hidden_tag) {
     constexpr int kHidden = decltype(hidden_tag)::value;
     if (rms_weight_ptr == nullptr) {
-      launch_post_pre<kHidden, false, false>(
+      return launch_post_pre<kHidden, false, false>(
           y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr,
           hc_base_ptr, num_batch, norm_eps, hc_eps, magnitude, nullptr, 0.f, stream, use_pdl);
     } else if (cast_bfloat_for_norm) {
-      launch_post_pre<kHidden, true, true>(y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr,
-                                           H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr,
-                                           num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr,
-                                           rms_eps, stream, use_pdl);
+      return launch_post_pre<kHidden, true, true>(
+          y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr,
+          hc_base_ptr, num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps, stream,
+          use_pdl);
     } else {
-      launch_post_pre<kHidden, true, false>(y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr,
-                                            H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr,
-                                            num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr,
-                                            rms_eps, stream, use_pdl);
+      return launch_post_pre<kHidden, true, false>(
+          y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr,
+          hc_base_ptr, num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps, stream,
+          use_pdl);
     }
   };
 
   if (hidden_dim == 6144) {
-    by_hidden(std::integral_constant<int, 6144>{});
+    return by_hidden(std::integral_constant<int, 6144>{});
   } else if (hidden_dim == 4096) {
-    by_hidden(std::integral_constant<int, 4096>{});
+    return by_hidden(std::integral_constant<int, 4096>{});
   } else if (hidden_dim == 3072) {
-    by_hidden(std::integral_constant<int, 3072>{});
+    return by_hidden(std::integral_constant<int, 3072>{});
   } else {
-    return;
+    return cudaErrorInvalidValue;
   }
 }
 
-void fuse_ihc_post_async(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr,
-                         const __nv_bfloat16* residual_ptr, const float* H_post_ptr, int num_batch,
-                         int hc_mult, int hidden_dim, cudaStream_t stream, bool use_pdl) {
+cudaError_t fuse_ihc_post_async(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr,
+                                const __nv_bfloat16* residual_ptr, const float* H_post_ptr,
+                                int num_batch, int hc_mult, int hidden_dim, cudaStream_t stream,
+                                bool use_pdl) {
   if (hc_mult != 4) {
-    return;
+    return cudaErrorInvalidValue;
   }
   if (hidden_dim == 6144) {
-    launch_post<6144>(output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, stream, use_pdl);
+    return launch_post<6144>(output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, stream,
+                             use_pdl);
   } else if (hidden_dim == 4096) {
-    launch_post<4096>(output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, stream, use_pdl);
+    return launch_post<4096>(output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, stream,
+                             use_pdl);
   } else if (hidden_dim == 3072) {
-    launch_post<3072>(output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, stream, use_pdl);
+    return launch_post<3072>(output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, stream,
+                             use_pdl);
   } else {
-    return;
+    return cudaErrorInvalidValue;
   }
 }
 
-void fuse_ihc_head_async(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr, const float* w_ptr,
-                         const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch,
-                         int hc_mult, int hidden_dim, float norm_eps, float hc_eps,
-                         cudaStream_t stream, const __nv_bfloat16* rms_weight_ptr, float rms_eps,
-                         bool cast_bfloat_for_norm, bool use_pdl) {
+cudaError_t fuse_ihc_head_async(__nv_bfloat16* output_ptr, const __nv_bfloat16* x_ptr,
+                                const float* w_ptr, const float* hc_scale_ptr,
+                                const float* hc_base_ptr, int num_batch, int hc_mult,
+                                int hidden_dim, float norm_eps, float hc_eps, cudaStream_t stream,
+                                const __nv_bfloat16* rms_weight_ptr, float rms_eps,
+                                bool cast_bfloat_for_norm, bool use_pdl) {
   if (hc_mult != 4) {
-    return;
+    return cudaErrorInvalidValue;
   }
   auto by_hidden = [&](auto hidden_tag) {
     constexpr int kHidden = decltype(hidden_tag)::value;
     if (rms_weight_ptr == nullptr) {
-      launch_pre_head<kHidden, false, false, false>(output_ptr, nullptr, x_ptr, w_ptr, hc_scale_ptr,
-                                                    hc_base_ptr, num_batch, norm_eps, hc_eps, 0.f,
-                                                    nullptr, 0.f, stream, use_pdl);
+      return launch_pre_head<kHidden, false, false, false>(
+          output_ptr, nullptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch, norm_eps, hc_eps,
+          0.f, nullptr, 0.f, stream, use_pdl);
     } else if (cast_bfloat_for_norm) {
-      launch_pre_head<kHidden, false, true, true>(output_ptr, nullptr, x_ptr, w_ptr, hc_scale_ptr,
-                                                  hc_base_ptr, num_batch, norm_eps, hc_eps, 0.f,
-                                                  rms_weight_ptr, rms_eps, stream, use_pdl);
+      return launch_pre_head<kHidden, false, true, true>(
+          output_ptr, nullptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch, norm_eps, hc_eps,
+          0.f, rms_weight_ptr, rms_eps, stream, use_pdl);
     } else {
-      launch_pre_head<kHidden, false, true, false>(output_ptr, nullptr, x_ptr, w_ptr, hc_scale_ptr,
-                                                   hc_base_ptr, num_batch, norm_eps, hc_eps, 0.f,
-                                                   rms_weight_ptr, rms_eps, stream, use_pdl);
+      return launch_pre_head<kHidden, false, true, false>(
+          output_ptr, nullptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch, norm_eps, hc_eps,
+          0.f, rms_weight_ptr, rms_eps, stream, use_pdl);
     }
   };
 
   if (hidden_dim == 6144) {
-    by_hidden(std::integral_constant<int, 6144>{});
+    return by_hidden(std::integral_constant<int, 6144>{});
   } else if (hidden_dim == 4096) {
-    by_hidden(std::integral_constant<int, 4096>{});
+    return by_hidden(std::integral_constant<int, 4096>{});
   } else if (hidden_dim == 3072) {
-    by_hidden(std::integral_constant<int, 3072>{});
+    return by_hidden(std::integral_constant<int, 3072>{});
   } else {
-    return;
+    return cudaErrorInvalidValue;
   }
 }
 

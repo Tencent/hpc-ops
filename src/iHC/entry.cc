@@ -87,19 +87,22 @@ std::tuple<torch::Tensor, torch::Tensor> fuse_ihc_pre_entry(
   const bool fuse_rms_norm = rms_weight_ptr != nullptr;
   const size_t scratch_floats =
       splitk::ihc_pre_splitk_scratch_floats(num_batch, hc_mult, hidden_dim, fuse_rms_norm, mode);
+  cudaError_t status;
   if (scratch_floats != 0) {
     torch::Tensor scratch =
         torch::empty({static_cast<int64_t>(scratch_floats)}, options.dtype(torch::kFloat32));
-    splitk::fuse_ihc_pre_splitk_async(
+    status = splitk::fuse_ihc_pre_splitk_async(
         output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
         hc_mult, hidden_dim, norm_eps, hc_eps, magnitude,
         reinterpret_cast<float *>(scratch.mutable_data_ptr()), stream, true, rms_weight_ptr,
         static_cast<float>(rms_eps), cast_bfloat_for_norm);
   } else {
-    fuse_ihc_pre_async(output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr,
-                       num_batch, hc_mult, hidden_dim, norm_eps, hc_eps, magnitude, stream,
-                       rms_weight_ptr, rms_eps, cast_bfloat_for_norm);
+    status = fuse_ihc_pre_async(output_y_ptr, output_H_post_ptr, x_ptr, w_ptr, hc_scale_ptr,
+                                hc_base_ptr, num_batch, hc_mult, hidden_dim, norm_eps, hc_eps,
+                                magnitude, stream, rms_weight_ptr, rms_eps, cast_bfloat_for_norm);
   }
+  TORCH_CHECK(status == cudaSuccess,
+              "fuse_ihc_pre CUDA launch failed: ", cudaGetErrorString(status));
 
   return std::make_tuple(output_y, output_H_post);
 }
@@ -166,17 +169,19 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_ihc_post_pre_entry(
   torch::Tensor z = torch::empty({num_batch, hidden_dim}, options);
   torch::Tensor H_post_out = torch::empty({num_batch, hc_mult}, options.dtype(torch::kFloat32));
 
-  fuse_ihc_post_pre_async(reinterpret_cast<__nv_bfloat16 *>(y.mutable_data_ptr()),
-                          reinterpret_cast<__nv_bfloat16 *>(z.mutable_data_ptr()),
-                          reinterpret_cast<float *>(H_post_out.mutable_data_ptr()),
-                          reinterpret_cast<const __nv_bfloat16 *>(xa.const_data_ptr()),
-                          reinterpret_cast<const __nv_bfloat16 *>(residual.const_data_ptr()),
-                          reinterpret_cast<const float *>(H_post_in.const_data_ptr()),
-                          reinterpret_cast<const float *>(w.const_data_ptr()),
-                          reinterpret_cast<const float *>(hc_scale.const_data_ptr()),
-                          reinterpret_cast<const float *>(hc_base.const_data_ptr()), num_batch,
-                          hc_mult, hidden_dim, norm_eps, hc_eps, magnitude, stream, rms_weight_ptr,
-                          rms_eps, cast_bfloat_for_norm);
+  const cudaError_t status = fuse_ihc_post_pre_async(
+      reinterpret_cast<__nv_bfloat16 *>(y.mutable_data_ptr()),
+      reinterpret_cast<__nv_bfloat16 *>(z.mutable_data_ptr()),
+      reinterpret_cast<float *>(H_post_out.mutable_data_ptr()),
+      reinterpret_cast<const __nv_bfloat16 *>(xa.const_data_ptr()),
+      reinterpret_cast<const __nv_bfloat16 *>(residual.const_data_ptr()),
+      reinterpret_cast<const float *>(H_post_in.const_data_ptr()),
+      reinterpret_cast<const float *>(w.const_data_ptr()),
+      reinterpret_cast<const float *>(hc_scale.const_data_ptr()),
+      reinterpret_cast<const float *>(hc_base.const_data_ptr()), num_batch, hc_mult, hidden_dim,
+      norm_eps, hc_eps, magnitude, stream, rms_weight_ptr, rms_eps, cast_bfloat_for_norm);
+  TORCH_CHECK(status == cudaSuccess,
+              "fuse_ihc_post_pre CUDA launch failed: ", cudaGetErrorString(status));
 
   return std::make_tuple(y, z, H_post_out);
 }
@@ -222,8 +227,10 @@ torch::Tensor fuse_ihc_post_entry(const torch::Tensor &x, const torch::Tensor &r
   const auto *H_post_ptr = reinterpret_cast<const float *>(H_post.const_data_ptr());
   auto *output_ptr = reinterpret_cast<__nv_bfloat16 *>(output.mutable_data_ptr());
 
-  fuse_ihc_post_async(output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, hc_mult, hidden_dim,
-                      stream);
+  const cudaError_t status = fuse_ihc_post_async(output_ptr, x_ptr, residual_ptr, H_post_ptr,
+                                                 num_batch, hc_mult, hidden_dim, stream);
+  TORCH_CHECK(status == cudaSuccess,
+              "fuse_ihc_post CUDA launch failed: ", cudaGetErrorString(status));
 
   return output;
 }
@@ -294,18 +301,21 @@ torch::Tensor fuse_ihc_head_entry(const torch::Tensor &x, const torch::Tensor &w
   const bool fuse_rms_norm = rms_weight_ptr != nullptr;
   const size_t scratch_floats =
       splitk::ihc_head_splitk_scratch_floats(num_batch, hc_mult, hidden_dim, fuse_rms_norm, mode);
+  cudaError_t status;
   if (scratch_floats != 0) {
     torch::Tensor scratch =
         torch::empty({static_cast<int64_t>(scratch_floats)}, options.dtype(torch::kFloat32));
-    splitk::fuse_ihc_head_splitk_async(
+    status = splitk::fuse_ihc_head_splitk_async(
         output_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch, hc_mult, hidden_dim,
         norm_eps, hc_eps, reinterpret_cast<float *>(scratch.mutable_data_ptr()), stream, true,
         rms_weight_ptr, static_cast<float>(rms_eps), cast_bfloat_for_norm);
   } else {
-    fuse_ihc_head_async(output_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch, hc_mult,
-                        hidden_dim, norm_eps, hc_eps, stream, rms_weight_ptr, rms_eps,
-                        cast_bfloat_for_norm);
+    status = fuse_ihc_head_async(output_ptr, x_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
+                                 hc_mult, hidden_dim, norm_eps, hc_eps, stream, rms_weight_ptr,
+                                 rms_eps, cast_bfloat_for_norm);
   }
+  TORCH_CHECK(status == cudaSuccess,
+              "fuse_ihc_head CUDA launch failed: ", cudaGetErrorString(status));
 
   return output;
 }
