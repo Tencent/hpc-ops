@@ -57,7 +57,7 @@ def temperature_sample(
         require(draft_token_ids.dtype == torch.int64, "draft_token_ids dtype must be int64")
     _vector(draft_token_ids, logits, torch.int64, "draft_token_ids")
     require(temperature is not None or temperature_val > 0, "scalar temperature must be > 0")
-    batch, width = logits.shape
+    batch = logits.shape[0]
     output = torch.empty((batch, 1), device=logits.device, dtype=torch.int32)
     if not batch:
         return output
@@ -70,10 +70,6 @@ def temperature_sample(
         gumbel_noise is not None or seed > 0,
         "seed must be > 0 when gumbel_noise is not provided",
     )
-    offset = reserve_rng_async(logits, gumbel_noise is not None)
-    shape = sampler_workspace_shape(logits)
-    scores = torch.empty(shape, device=logits.device, dtype=torch.float32)
-    tokens = torch.empty(shape, device=logits.device, dtype=torch.int32)
     temperature_sample_async(
         logits,
         temperature,
@@ -81,9 +77,6 @@ def temperature_sample(
         gumbel_noise,
         draft_token_ids,
         seed,
-        offset,
-        scores,
-        tokens,
         output,
     )
     return output

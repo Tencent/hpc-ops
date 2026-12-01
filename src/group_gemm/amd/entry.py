@@ -41,8 +41,7 @@ def reformat_x_scale(x_scale, seqlens, cu_seqlens, out_x_scale, num_seq_per_grou
     check_tensor(output, x_scale, torch.float32, "out_x_scale")
     require(output.shape == (cols, rows), "out_x_scale must have shape [N,M]")
     if rows and groups:
-        offsets = torch.empty(groups, device=x_scale.device, dtype=torch.int64)
-        reformat_x_scale_async(x_scale, output, seqlens, cu_seqlens, offsets, num_seq_per_group_avg)
+        reformat_x_scale_async(x_scale, output, seqlens, cu_seqlens, num_seq_per_group_avg)
     return output
 
 

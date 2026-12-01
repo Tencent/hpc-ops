@@ -64,16 +64,28 @@ def _stem_tpd_kernel(
     ratio = (qpos - k).to(tl.float32) / tl.maximum(decay - 1, 1)
     decayed = tl.floor(k + ratio * (k * alpha - k)).to(tl.int32)
     budget = tl.where((qpos < k) | (decay <= 1), k, tl.maximum(1, tl.minimum(k, decayed)))
-    # Bit-by-bit search for the highest threshold still admitting the budget, so
-    # exact ties at it can exceed the budget rather than be split arbitrarily.
-    threshold = tl.full((), 0x80, tl.uint32)
+    # Keep every block at the rank boundary, including exact ties.
+    threshold = tl.where(budget <= 0, 0xFFFF, 0x80).to(tl.uint32)
     total_finite = tl.sum(finite.to(tl.int32), 0)
-    if budget < total_finite:
-        threshold = tl.full((), 0, tl.uint32)
-        for bit in range(15, -1, -1):
-            candidate = threshold | (1 << bit).to(tl.uint32)
-            count = tl.sum((ordered >= candidate).to(tl.int32), 0)
-            threshold = tl.where(count >= budget, candidate, threshold)
+    if (budget > 0) & (budget < total_finite):
+        if BLOCK <= 128:
+            keys = tl.sort(ordered, descending=True)
+            threshold = tl.sum(tl.gather(keys, (budget - 1)[None], 0), 0)
+        elif BLOCK <= 2048:
+            low = tl.min(tl.where(finite, ordered, 0xFFFF))
+            high = tl.max(ordered)
+            while low < high:
+                pivot = low + (high - low + 1) // 2
+                count = tl.sum((ordered >= pivot).to(tl.int32), 0)
+                low = tl.where(count >= budget, pivot, low)
+                high = tl.where(count <= budget, pivot - (count < budget).to(tl.uint32), high)
+            threshold = low
+        else:
+            threshold = tl.full((), 0, tl.uint32)
+            for bit in range(15, -1, -1):
+                candidate = threshold | (1 << bit).to(tl.uint32)
+                count = tl.sum((ordered >= candidate).to(tl.int32), 0)
+                threshold = tl.where(count >= budget, candidate, threshold)
     diagonal = tl.minimum(qpos, kblocks - 1)
     selected = (ordered >= threshold) | (cols < initial_blocks)
     selected |= ((cols <= diagonal) & (cols > diagonal - window_size)) | (cols == diagonal)
@@ -119,6 +131,6 @@ def stem_tpd_async(
                 k_block_num_bias_medium,
                 k_block_num_rate_large,
                 k_block_num_bias_large,
-                num_warps=4 if kcols <= 4096 else 8,
+                num_warps=1 if kcols <= 2048 else (4 if kcols <= 4096 else 8),
                 enable_fp_fusion=False,
             )

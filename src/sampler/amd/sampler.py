@@ -34,6 +34,23 @@ def _noise(NOISE, OFFSET, seed, row, cols, WIDTH: tl.constexpr, EXTERNAL: tl.con
     return noise
 
 
+@triton.jit
+def _temperature_noise(STATE, seed, tile_id, SHARDS: tl.constexpr, BLOCK: tl.constexpr):
+    # A tile claims its own counter range. Sharding keeps concurrent tiles
+    # from serializing on one atomic, and each replay claims a fresh range.
+    shard = tile_id % SHARDS
+    sequence = tl.atomic_add(STATE + shard, 1, sem="relaxed").to(tl.uint64)
+    offset = (sequence * SHARDS + shard.to(tl.uint64)) * (BLOCK // 4)
+    counters = offset + tl.arange(0, BLOCK // 4).to(tl.uint64)
+    key = seed.to(tl.uint64) ^ 0x9E3779B97F4A7C15
+    a, b, c, d = tl.randint4x(key, counters)
+    bits = tl.reshape(tl.join(tl.join(a, c), tl.join(b, d)), (BLOCK,)).to(tl.uint32)
+    u = tl.minimum((bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10, 0.9999999403953552)
+    # Use the series for -log(1-u) near zero to keep precision in the winning tail.
+    exponential = tl.where(u < 0.00390625, u * (1.0 + 0.5 * u), -tl.log(1.0 - u))
+    return -tl.log(exponential)
+
+
 # Temperature-only path: each tile reduces to its best Gumbel score and token,
 # and _temperature_finish picks across tiles. Equal scores take the lower token.
 @triton.jit
@@ -42,13 +59,14 @@ def _temperature_kernel(
     TEMPERATURE,
     NOISE,
     DRAFT,
-    OFFSET,
+    RNG_STATE,
     SCORES,
     TOKENS,
     WIDTH: tl.constexpr,
     STRIDE: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
+    RNG_SHARDS: tl.constexpr,
     HAS_TEMP: tl.constexpr,
     EXTERNAL: tl.constexpr,
     HAS_DRAFT: tl.constexpr,
@@ -56,21 +74,33 @@ def _temperature_kernel(
     seed,
 ):
     tile, row = tl.program_id(0), tl.program_id(1)
-    cols = tile * BLOCK + tl.arange(0, BLOCK)
+    lanes = tl.arange(0, BLOCK)
+    cols = tile * BLOCK + lanes
     valid = cols < WIDTH
     x = tl.load(X + row.to(tl.int64) * STRIDE + cols, valid, other=float("-inf")).to(tl.float32)
     t = tl.load(TEMPERATURE + row) if HAS_TEMP else temperature
-    score = tl.div_rn(x, t)
+    if EXTERNAL:
+        score = tl.div_rn(x, t)
+    else:
+        reciprocal = tl.div_rn(1.0, t)
+        if (reciprocal >= 1.17549435e-38) & (reciprocal < float("inf")):
+            score = x * reciprocal
+        else:
+            score = tl.div_rn(x, t)
     if HAS_DRAFT:
         draft = tl.load(DRAFT + row)
         score = tl.where(cols == draft, float("-inf"), score)
     if EXTERNAL:
         noise = tl.load(NOISE + row.to(tl.int64) * WIDTH + cols, valid, other=0)
     else:
-        noise = _noise(NOISE, OFFSET, seed, row, cols, WIDTH, False)
+        noise = _temperature_noise(RNG_STATE, seed, row * TILES + tile, RNG_SHARDS, BLOCK)
     score = tl.where(valid, score + noise, float("-inf"))
-    best = tl.max(score, 0)
-    token = tl.min(tl.where(valid & (score == best), cols, 2147483647), 0)
+    if EXTERNAL:
+        best = tl.max(score, 0)
+        token = tl.min(tl.where(valid & (score == best), cols, 2147483647), 0)
+    else:
+        best, lane = tl.max(score, 0, return_indices=True, return_indices_tie_break_left=True)
+        token = tile * BLOCK + lane
     tl.store(SCORES + row * TILES + tile, best)
     tl.store(TOKENS + row * TILES + tile, token)
 
@@ -265,8 +295,25 @@ def _or(first, second):
 
 
 _BLOCK_SIZE = 4096
+_TEMPERATURE_BLOCK = 1024
+_TEMPERATURE_RNG_SHARDS = 4096
 _rng_states = {}
 _rng_lock = threading.Lock()
+
+
+def _rng_state(device, shards):
+    key = (device, shards)
+    stream = torch.cuda.current_stream(device)
+    with _rng_lock:
+        if key not in _rng_states:
+            state = torch.zeros((shards,), device=device, dtype=torch.int64)
+            ready = torch.cuda.Event()
+            ready.record(stream)
+            _rng_states[key] = state, ready, stream
+        state, ready, init_stream = _rng_states[key]
+    if stream != init_stream:
+        stream.wait_event(ready)
+    return state
 
 
 def reserve_rng_async(reference, external):
@@ -274,14 +321,7 @@ def reserve_rng_async(reference, external):
         return None
     device = reference.device
     with torch.cuda.device(device):
-        with _rng_lock:
-            if device not in _rng_states:
-                state = torch.zeros((), device=device, dtype=torch.int64)
-                ready = torch.cuda.Event()
-                ready.record()
-                _rng_states[device] = state, ready
-            state, ready = _rng_states[device]
-        torch.cuda.current_stream(device).wait_event(ready)
+        state = _rng_state(device, 1)
         offset = torch.empty((), device=device, dtype=torch.int64)
         _reserve_rng[(1,)](state, offset, reference.numel(), num_warps=1)
     return offset
@@ -298,34 +338,37 @@ def temperature_sample_async(
     gumbel_noise,
     draft_token_ids,
     seed,
-    offset,
-    scores,
-    tokens,
     output,
 ):
     batch, width = logits.shape
     if not batch:
         return
     with torch.cuda.device(logits.device):
-        tiles = triton.cdiv(width, _BLOCK_SIZE)
+        tiles = triton.cdiv(width, _TEMPERATURE_BLOCK)
+        scores = torch.empty((batch, tiles), device=logits.device, dtype=torch.float32)
+        tokens = torch.empty_like(scores, dtype=torch.int32)
+        state = (
+            None if gumbel_noise is not None else _rng_state(logits.device, _TEMPERATURE_RNG_SHARDS)
+        )
         _temperature_kernel[(tiles, batch)](
             logits,
             temperature,
             gumbel_noise,
             draft_token_ids,
-            offset,
+            state,
             scores,
             tokens,
             width,
             logits.stride(0),
             tiles,
-            _BLOCK_SIZE,
+            _TEMPERATURE_BLOCK,
+            _TEMPERATURE_RNG_SHARDS,
             temperature is not None,
             gumbel_noise is not None,
             draft_token_ids is not None,
             temperature_val,
             seed,
-            num_warps=4,
+            num_warps=4 if batch <= 4 or gumbel_noise is not None else 1,
             enable_fp_fusion=False,
         )
         _temperature_finish[(batch,)](
