@@ -482,14 +482,16 @@ __device__ __forceinline__ void ihc_post_pre_rows_device(
   constexpr int kWarpsPerBlock = kThreadsPerBlock / 32;
   constexpr int kChunksPerRow = kHiddenDim / (kThreadsPerBlock * kElementsPerThread);
   constexpr bool kSm90 = HPC_TARGET_ARCH == 90;
-  constexpr bool kSingleRow = kSm90 && kRowsPerBlock == 1;
+  constexpr bool kSm90SingleRow = kSm90 && kRowsPerBlock == 1;
+  constexpr bool kFullBlock =
+      kSm90SingleRow || (kRowsPerBlock == 1 && kHiddenDim == 4096 && kFuseRmsNorm);
   static_assert(kHiddenDim % (kThreadsPerBlock * kElementsPerThread) == 0,
                 "block span must divide hidden size");
   if constexpr (kUsePDL) {
     cudaGridDependencySynchronize();
   }
   const int row_base = blockIdx.x * kRowsPerBlock;
-  const int valid_rows = kSingleRow ? 1 : min(kRowsPerBlock, num_batch - row_base);
+  const int valid_rows = kFullBlock ? 1 : min(kRowsPerBlock, num_batch - row_base);
   const int warp = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
   __shared__ float smem_partial[kRowsPerBlock][kProjRows + 1][kWarpsPerBlock];
@@ -518,7 +520,7 @@ __device__ __forceinline__ void ihc_post_pre_rows_device(
             xa_ptr + static_cast<int64_t>(row_base + r) * kHiddenDim + col);
       }
     }
-#pragma unroll(kSingleRow ? kHCMult : 1)
+#pragma unroll(kSm90SingleRow ? kHCMult : 1)
     for (int i = 0; i < kHCMult; ++i) {
       const int flat = i * kHiddenDim + col;
       vec_t<float, kElementsPerThread> reg_y[kRowsPerBlock];
@@ -915,6 +917,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 #if HPC_TARGET_ARCH == 90
 enum class PostPrePath { Rows, Retained, Cluster, ReloadPostOutput, SharedPostOutput };
 
+// Keep the tuned two-CTA bound for Retained, which can cause a few bytes of spills.
 template <int kHiddenDim, int kThreadsPerBlock, PostPrePath kPath, int kRowsPerBlock,
           int kClusterBlocks, int kMinBlocksPerSm, bool kUsePDL, bool kFuseRmsNorm,
           bool kCastBfloatForNorm, int kEpilogueThreadsPerRow = kThreadsPerBlock>
@@ -1037,11 +1040,13 @@ struct IhcPostPreUmmaStorage {
 template <int kHCMult, int kHiddenDim, int kElementsPerThread, int kThreadsPerBlock, bool kUsePDL,
           bool kFuseRmsNorm, bool kCastBfloatForNorm, bool kWeightsAligned32,
           int kAccumulatorGroups>
-__global__ void fuse_ihc_post_pre_umma_kernel(
-    __nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr, float* H_post_out_ptr, const __nv_bfloat16* xa_ptr,
-    const __nv_bfloat16* residual_ptr, const float* H_post_in_ptr, const float* w_ptr,
-    const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch, float norm_eps,
-    float hc_eps, float magnitude, const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
+__global__ void __launch_bounds__(kThreadsPerBlock, 2)
+    fuse_ihc_post_pre_umma_kernel(__nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr, float* H_post_out_ptr,
+                                  const __nv_bfloat16* xa_ptr, const __nv_bfloat16* residual_ptr,
+                                  const float* H_post_in_ptr, const float* w_ptr,
+                                  const float* hc_scale_ptr, const float* hc_base_ptr,
+                                  int num_batch, float norm_eps, float hc_eps, float magnitude,
+                                  const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
   static_assert((kHiddenDim == 3072 || kHiddenDim == 4096 || kHiddenDim == 6144) && kHCMult == 4 &&
                     kElementsPerThread == 8 && kThreadsPerBlock == 256 && kWeightsAligned32,
                 "supported UMMA layout");
@@ -1099,7 +1104,9 @@ __global__ void fuse_ihc_post_pre_umma_kernel(
   auto sB1 = cute::make_tensor(cute::make_smem_ptr(reinterpret_cast<cute::bfloat16_t*>(smem.b[1])),
                                SmemLayoutB{});
   constexpr uint32_t kTmemAccWidth = 8 * kParts;
-  constexpr uint32_t kTmemPartitionStride = 1u << 20;  // high/low 32K partition selector
+  constexpr int kTmemHalfSubpartition = 16;
+  // Select the lower or upper 16 datapaths within each 32-datapath subpartition.
+  constexpr uint32_t kTmemPartitionStride = kTmemHalfSubpartition * cute::TMEM::DP<float>::value;
   int phase[2] = {0, 0};
   constexpr int kTilesPerChannel = kSlice / kBlockK;
   // Reuse each XA tile across channels for hidden size 6144.
@@ -1236,9 +1243,11 @@ __global__ void fuse_ihc_post_pre_umma_kernel(
       }
     }
 #pragma unroll
-    for (int p = 0; p < 8; ++p) projection[p] += __shfl_xor_sync(0xffffffff, projection[p], 16);
-    const int row = warp * 16 + lane;
-    if (lane < 16) {
+    for (int p = 0; p < 8; ++p) {
+      projection[p] += __shfl_xor_sync(0xffffffff, projection[p], kTmemHalfSubpartition);
+    }
+    const int row = warp * kTmemHalfSubpartition + lane;
+    if (lane < kTmemHalfSubpartition) {
 #pragma unroll
       for (int p = 0; p < 8; ++p) smem.projection[row][p] = projection[p];
     }

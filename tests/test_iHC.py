@@ -478,7 +478,16 @@ def test_fuse_ihc_head_with_rms_weight(num_batch, hidden_dim, norm_eps, hc_eps):
 @pytest.mark.parametrize("op", ["pre", "post_pre", "head"])
 @pytest.mark.parametrize(
     ("num_batch", "hidden_dim"),
-    [(1, 6144), (80, 6144), (297, 6144), (7, 4096), (512, 4096), (1, 3072), (128, 3072)],
+    [
+        (1, 6144),
+        (80, 6144),
+        (297, 6144),
+        (7, 4096),
+        (149, 4096),
+        (512, 4096),
+        (1, 3072),
+        (128, 3072),
+    ],
 )
 def test_fuse_ihc_cast_bfloat_for_norm(op, num_batch, hidden_dim):
     """Use exact half gates and BF16 midpoints to distinguish the two RMSNorm modes."""
