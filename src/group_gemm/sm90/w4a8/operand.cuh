@@ -33,7 +33,7 @@ __device__ __forceinline__ void copy_weight_16(void *destination, const void *so
 // Shared W: [2][TileN/64][128][uint4]. Relative physical layout is
 // [E,K128,N64,warp4,lane_group8,K32_4,rowpair2]; shared keeps one K128 tile.
 // The caller commits/waits cp.async together with its activation/AS stage.
-template <class Config, bool kPairedGateUp = false>
+template <class Config, bool kPairedGateUp>
 __device__ __forceinline__ void issue_weight_stage(uint8_t *shared_weight, uint8_t *shared_relative,
                                                    const int32_t *weight, const uint8_t *relative,
                                                    int expert, int n_base, int k_base, int n, int k,
@@ -93,11 +93,11 @@ __device__ __forceinline__ uint2 decode_fp4x8(uint32_t packed, uint32_t exponent
 // One logical N64 panel for the calling warpgroup, across the complete K128.
 // Fragment shape is (16,1,4), so each K32 slice is a rank-2 MMA A operand.
 // kPanel is the compile-time fragment repetition, not the physical N64 index.
-template <class Config, int kPanel, bool kCached = false, class Fragment>
+template <class Config, int kPanel, bool kCached, class Fragment>
 __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight,
                                                     const uint8_t *shared_relative,
                                                     Fragment &fragment, int thread,
-                                                    const uint32_t *cached = nullptr) {
+                                                    const uint32_t *cached) {
   static_assert(kPanel >= 0 && kPanel < Config::kPanelsPerWarpGroup);
   auto registers = cute::recast<uint32_t>(fragment);
   const int local_thread = thread % 128;
@@ -294,7 +294,6 @@ struct W4A8CpAsyncPipeline {
   static constexpr int kM = Config::kTileM;
   static constexpr int kN = Config::kTileN;
   static constexpr int kK = Config::kTileK;
-  static constexpr int kStages = Config::kStage;
   static constexpr bool kPairedGateUp = kGather && kN >= 256;
   static constexpr bool kPrefetchCommon = Schedule.prefetch_common_scale;
   static constexpr bool kVectorAS = Schedule.activation == ActivationLoad::kGroupedRowScales;

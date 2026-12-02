@@ -41,9 +41,9 @@ __device__ __forceinline__ void quantize_w4a8_group(vec_t<float, kValues> values
   if (threadIdx.x % kGroupLanes == 0) *scale_output = scale;
 }
 
-template<int kValues>
-__device__ __forceinline__ void apply_swiglu_bf16(vec_t<float, kValues> &gate, vec_t<float, kValues> up,
-                                                  float swiglu_limit) {
+template <int kValues>
+__device__ __forceinline__ void apply_swiglu_bf16(vec_t<float, kValues> &gate,
+                                                  vec_t<float, kValues> up, float swiglu_limit) {
   if (swiglu_limit > 0.0f) {
 #pragma unroll
     for (int i = 0; i < kValues; ++i) {
@@ -154,8 +154,8 @@ __global__ void w4a8_quant_kernel(const __nv_bfloat16 *input, __nv_fp8_e4m3 *out
 // [rows,2*width].
 template <bool kActivate>
 inline bool w4a8_quantize_async(const void *input, void *output, float *scales, int rows, int width,
-                                cudaStream_t stream, int *reset_seqlens = nullptr,
-                                int num_experts = 0, float swiglu_limit = 0.0f) {
+                                cudaStream_t stream, int *reset_seqlens, int num_experts,
+                                float swiglu_limit = 0.0f) {
   if (rows == 0) return true;
   const int groups = rows * (width / w4a8_kernels::kQuantGroupSize);
   const dim3 grid(static_cast<unsigned int>((groups + 3) / 4));
@@ -172,8 +172,8 @@ inline bool w4a8_quantize_async(const void *input, void *output, float *scales, 
     config.stream = stream;
     config.attrs = &attribute;
     config.numAttrs = 1;
-    const bool early_dispatch = rows <= w4a8_kernels::kEarlySwiGluMaxRows &&
-                                width <= w4a8_kernels::kEarlySwiGluMaxWidth;
+    const bool early_dispatch =
+        rows <= w4a8_kernels::kEarlySwiGluMaxRows && width <= w4a8_kernels::kEarlySwiGluMaxWidth;
     auto kernel = early_dispatch ? w4a8_kernels::w4a8_quant_kernel<true, false, true>
                                  : w4a8_kernels::w4a8_quant_kernel<true>;
     return cudaLaunchKernelEx(&config, kernel, source, destination, scales, width, groups,
@@ -182,11 +182,12 @@ inline bool w4a8_quantize_async(const void *input, void *output, float *scales, 
     constexpr int kGroupsPerBlock = w4a8_kernels::kQuantThreads *
                                     w4a8_kernels::kResetValuesPerLane /
                                     w4a8_kernels::kQuantGroupSize;
-    const dim3 reset_grid(static_cast<unsigned int>((groups + kGroupsPerBlock - 1) / kGroupsPerBlock));
+    const dim3 reset_grid(
+        static_cast<unsigned int>((groups + kGroupsPerBlock - 1) / kGroupsPerBlock));
     w4a8_kernels::w4a8_quant_kernel<false, true>
-        <<<reset_grid, w4a8_kernels::kQuantThreads, 0, stream>>>(
-            source, destination, scales, width, groups, groups_per_row, reset_seqlens, num_experts,
-            0.0f);
+        <<<reset_grid, w4a8_kernels::kQuantThreads, 0, stream>>>(source, destination, scales, width,
+                                                                 groups, groups_per_row,
+                                                                 reset_seqlens, num_experts, 0.0f);
   } else {
     w4a8_kernels::w4a8_quant_kernel<false><<<grid, w4a8_kernels::kQuantThreads, 0, stream>>>(
         source, destination, scales, width, groups, groups_per_row, nullptr, 0, 0.0f);

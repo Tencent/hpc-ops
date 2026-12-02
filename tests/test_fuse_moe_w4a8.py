@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from hpc.fuse_moe import fuse_moe_w4a8
 from hpc.w4a8 import prepare_w4a8_weights
 
 requires_sm90 = pytest.mark.skipif(
@@ -361,10 +362,14 @@ def test_w4a8_hy4_clamped_graph_updates_high_expert_routes(hy4_moe_case, m):
         x.copy_(x.roll(1, -1))
         weights.copy_(weights.roll(1, -1))
         invalid = route < 0
-        reference_arguments = (*arguments[:-2], route.masked_fill(invalid, 0),
-                               weights.masked_fill(invalid, 0))
-        reference = _reference(reference_arguments, raw, swiglu_limit=10.0,
-                               expert_lookup=expert_lookup)
+        reference_arguments = (
+            *arguments[:-2],
+            route.masked_fill(invalid, 0),
+            weights.masked_fill(invalid, 0),
+        )
+        reference = _reference(
+            reference_arguments, raw, swiglu_limit=10.0, expert_lookup=expert_lookup
+        )
         eager = hpc.fuse_moe_w4a8(*arguments, swiglu_limit=10.0)
         output.fill_(float("nan"))
         graph.replay()
@@ -465,6 +470,21 @@ def test_w4a8_moe_empty_and_fake_outputs(moe_case, hy4_moe_case):
             assert actual.device == fake[0].device
             output = torch.empty_like(actual)
             assert hpc.fuse_moe_w4a8(*fake, output=output, swiglu_limit=limit) is output
+
+
+@requires_sm90
+def test_w4a8_moe_torch_compile(moe_case):
+    arguments, _ = moe_case(1, 8)
+    expected = fuse_moe_w4a8(*arguments, swiglu_limit=10.0)
+    compiled = torch.compile(fuse_moe_w4a8, backend="aot_eager", fullgraph=True)
+
+    actual = compiled(*arguments, swiglu_limit=10.0)
+    assert torch.equal(actual, expected)
+
+    output = torch.full_like(expected, float("nan"))
+    actual = compiled(*arguments, output=output, swiglu_limit=10.0)
+    assert actual is output
+    assert torch.equal(actual, expected)
 
 
 @requires_sm90

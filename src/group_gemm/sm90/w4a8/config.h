@@ -27,18 +27,17 @@ CUTE_HOST_DEVICE constexpr auto select_rs_mma() {
 
 // A is the activation in the operator's naming. SwapAB puts weights into
 // WGMMA register operand A, and the existing swizzled activation into operand B.
-template <typename Tout, int kTileM, int kTileN = 64, int kTileK = 128, int kStages = 3>
+template <typename Tout, int kTileM, int kTileN, int kTileK, int kStages>
 struct W4A8GemmConfig
     : config::FP8GemmConfig<cute::float_e4m3_t, Tout, kTileM, kTileN, kTileK, kStages> {
   static_assert(kTileK == 128 && kTileN % 64 == 0);
   using Base = config::FP8GemmConfig<cute::float_e4m3_t, Tout, kTileM, kTileN, kTileK, kStages>;
-  static constexpr int kWarpGroups = kTileN >= 256 || (kTileN == 128 && kTileM == 40) ? 2 : 1;
+  static constexpr int kWarpGroups = kTileN >= 256 ? 2 : 1;
   static constexpr int kThreads = 128 * kWarpGroups;
   static constexpr int kPanelsPerWarpGroup = kTileN / (64 * kWarpGroups);
   static_assert(kTileN % (64 * kWarpGroups) == 0);
   using WarpGroupLayout = decltype(cute::make_layout(
       cute::make_shape(cute::Int<kWarpGroups>{}, cute::Int<1>{}, cute::Int<1>{})));
-  using TiledMMA = decltype(cute::make_tiled_mma(select_rs_mma<kTileM>(), WarpGroupLayout{}));
   // M40 has five groups of eight values and uses the four-value store atom.
   using R2SCopyAtomC =
       std::conditional_t<kTileM == 40, cute::Copy_Atom<cute::SM90_U16x4_STSM_T, Tout>,
@@ -100,7 +99,7 @@ constexpr KernelSchedule kernel_schedule() {
   constexpr bool kWarpGather = kWideM8 && Config::kStage == kThreeStageGateUp;
   constexpr int kDefaultMinBlocks = kWideM8 ? 3 : 2;
   constexpr bool kDynamicN = Profile == KernelProfile::kShortDownDynamicN ||
-                              Profile == KernelProfile::kTwelveScaleDownDynamicN;
+                             Profile == KernelProfile::kTwelveScaleDownDynamicN;
   static_assert(!kDynamicN || (!kGather && kTma));
   if constexpr (Profile == KernelProfile::kShortIntermediate ||
                 Profile == KernelProfile::kShortDownDynamicN) {

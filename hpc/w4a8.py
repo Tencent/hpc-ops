@@ -114,7 +114,9 @@ def prepare_mxfp4_w4a8(
         affected = below_window & nonzero
         if bool(affected.any()):
             if strict:
-                raise ValueError("Per-row E8M0 exponent range exceeds 11 for a nonzero weight group")
+                raise ValueError(
+                    "Per-row E8M0 exponent range exceeds 11 for a nonzero weight group"
+                )
             packed = _requantize_fp4_groups(groups, affected, delta)
 
     relative = (exponents.maximum(base) - base + 1).to(torch.uint8).contiguous()

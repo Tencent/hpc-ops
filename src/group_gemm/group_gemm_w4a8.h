@@ -27,17 +27,9 @@ __host__ __device__ constexpr int down_task_first_row(int packed) {
   return packed >> kRowCountBits;
 }
 
-__host__ __device__ constexpr int down_task_row_count(int packed) {
-  return packed & kMaxRowCount;
-}
+__host__ __device__ constexpr int down_task_row_count(int packed) { return packed & kMaxRowCount; }
 
 }  // namespace w4a8_detail
-// Build W4A8 M8 task maps with row bounds in the down map.
-void launch_build_w4a8_task_maps(void *gateup_task_map, void *down_task_map,
-                                 const int *cu_tiles, const int *tiles, int num_group,
-                                 int gate_up_num_tile_n, int down_num_tile_n,
-                                 int gateup_task_map_len, int down_task_map_len,
-                                 const int *down_row_prefix, cudaStream_t stream);
 
 struct W4A8GemmPlan {
   enum class Tile {

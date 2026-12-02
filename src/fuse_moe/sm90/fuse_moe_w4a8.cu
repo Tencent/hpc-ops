@@ -118,31 +118,20 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
     if (!w4a8_kernels::launch_prepare(input_ptr, topk_ids_ptr, workspace, shape, plan, stream))
       return false;
   } else {
-    // Match the small-batch cutoff in count_and_build_indices_async.
-    const bool split_routing = num_seq > 128;
-    auto *seqlens_to_reset = split_routing ? workspace.seqlens : nullptr;
+    // Split routing accumulates into seqlens above the shared 128-token cutoff.
+    auto *seqlens_to_reset = num_seq > 128 ? workspace.seqlens : nullptr;
     if (!w4a8_quantize_async<false>(input_ptr, workspace.gate_up_input,
                                     workspace.gate_up_input_scale, num_seq, hidden_size, stream,
                                     seqlens_to_reset, num_experts)) {
       return false;
     }
 
-    const int tile_m = plan.gate_up.tile_m;
-    // The small-batch count lets W4A8 replace the standard map launch with its packed map.
-    const bool pack_down_rows = !split_routing && tile_m == 8;
     fuse_moe_cp_async::count_and_build_indices_async(
         topk_ids_ptr, workspace.row_indices, workspace.topk_pos, workspace.seqlens,
-        workspace.cu_seqlens, workspace.tiles, workspace.cu_tiles,
-        pack_down_rows ? nullptr : workspace.gate_up_task_map,
-        pack_down_rows ? nullptr : workspace.down_task_map, plan.gate_up_num_tile_n,
-        plan.down_num_tile_n, plan.gate_up_task_map_len, plan.down_task_map_len, num_seq, num_topk,
-        num_experts, /*rank_ep=*/0, tile_m, stream);
-    if (pack_down_rows) {
-      group_gemm_cp_async::launch_build_w4a8_task_maps(
-          workspace.gate_up_task_map, workspace.down_task_map, workspace.cu_tiles, workspace.tiles,
-          num_experts, plan.gate_up_num_tile_n, plan.down_num_tile_n, plan.gate_up_task_map_len,
-          plan.down_task_map_len, workspace.cu_seqlens, stream);
-    }
+        workspace.cu_seqlens, workspace.tiles, workspace.cu_tiles, workspace.gate_up_task_map,
+        workspace.down_task_map, plan.gate_up_num_tile_n, plan.down_num_tile_n,
+        plan.gate_up_task_map_len, plan.down_task_map_len, num_seq, num_topk, num_experts,
+        /*rank_ep=*/0, plan.gate_up.tile_m, stream);
   }
 
   void *gate_up_output =

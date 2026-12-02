@@ -1,7 +1,5 @@
 // Copyright (C) 2026 Tencent.
 
-#include <cuda.h>
-
 #include <type_traits>
 
 #include "src/group_gemm/group_gemm_w4a8.h"
@@ -45,8 +43,7 @@ static Tile select_tile(int rows, bool gate_up, int input_rows, KernelProfile pr
   if (profile == KernelProfile::kTwelveScales) {
     if (rows > 112) return Tile::kGateM8N256ThreeStage;
     // The paired four-stage path keeps Top-4 concentrated routes fast.
-    if (input_rows <= 0 || rows > static_cast<int64_t>(input_rows) * 4)
-      return Tile::kGateM8N128;
+    if (input_rows <= 0 || rows > static_cast<int64_t>(input_rows) * 4) return Tile::kGateM8N128;
   }
   return Tile::kGateM8N256;
 }
@@ -57,24 +54,34 @@ static Result visit_tile(Tile tile, const Select &select) {
   using GateUp = std::true_type;
   using Down = std::false_type;
   switch (tile) {
-    case Tile::kGateM8N64: return select(Int<8>{}, Int<64>{}, Int<4>{}, GateUp{});
-    case Tile::kGateM8N128: return select(Int<8>{}, Int<128>{}, Int<4>{}, GateUp{});
-    case Tile::kGateM8N256: return select(Int<8>{}, Int<256>{}, Int<4>{}, GateUp{});
+    case Tile::kGateM8N64:
+      return select(Int<8>{}, Int<64>{}, Int<4>{}, GateUp{});
+    case Tile::kGateM8N128:
+      return select(Int<8>{}, Int<128>{}, Int<4>{}, GateUp{});
+    case Tile::kGateM8N256:
+      return select(Int<8>{}, Int<256>{}, Int<4>{}, GateUp{});
     case Tile::kGateM8N256ThreeStage:
       return select(Int<8>{}, Int<256>{}, Int<kThreeStageGateUp>{}, GateUp{});
-    case Tile::kGateM16: return select(Int<16>{}, Int<512>{}, Int<3>{}, GateUp{});
-    case Tile::kGateM40: return select(Int<40>{}, Int<256>{}, Int<5>{}, GateUp{});
-    case Tile::kDownM8: return select(Int<8>{}, Int<128>{}, Int<4>{}, Down{});
-    case Tile::kDownM16: return select(Int<16>{}, Int<128>{}, Int<4>{}, Down{});
-    case Tile::kDownM40: return select(Int<40>{}, Int<256>{}, Int<4>{}, Down{});
-    case Tile::kInvalid: return {};
+    case Tile::kGateM16:
+      return select(Int<16>{}, Int<512>{}, Int<3>{}, GateUp{});
+    case Tile::kGateM40:
+      return select(Int<40>{}, Int<256>{}, Int<5>{}, GateUp{});
+    case Tile::kDownM8:
+      return select(Int<8>{}, Int<128>{}, Int<4>{}, Down{});
+    case Tile::kDownM16:
+      return select(Int<16>{}, Int<128>{}, Int<4>{}, Down{});
+    case Tile::kDownM40:
+      return select(Int<40>{}, Int<256>{}, Int<4>{}, Down{});
+    case Tile::kInvalid:
+      return {};
   }
   return {};
 }
 
 W4A8GemmPlan group_gemm_w4a8_plan(int expanded_rows, int n, int k, bool gate_up, int input_rows) {
   if (!valid_gemm_shape(expanded_rows, n, k, gate_up)) return {};
-  const auto tile = select_tile(expanded_rows, gate_up, input_rows, projection_profile(gate_up, n, k));
+  const auto tile =
+      select_tile(expanded_rows, gate_up, input_rows, projection_profile(gate_up, n, k));
   return visit_tile<W4A8GemmPlan>(tile, [tile](auto m, auto n, auto, auto gather) {
     return W4A8GemmPlan{tile, decltype(m)::value, decltype(n)::value,
                         decltype(gather)::value && decltype(n)::value >= 256};
@@ -206,7 +213,7 @@ static bool launch_group_gemm_w4a8(void *output, const void *x, const float *x_s
         return tune_12_scales
                    ? enqueue.template operator()<KernelProfile::kTwelveScales>(tma_a, tma_as)
                    : enqueue.template operator()<KernelProfile::kTwelveScaleDownDynamicN>(tma_a,
-                                                                                         tma_as);
+                                                                                          tma_as);
       }
     }
     constexpr bool kWarpGather = kGather && kM == 8 && kN == 256 && kStages == kThreeStageGateUp;
@@ -227,9 +234,12 @@ static bool launch_group_gemm_w4a8(void *output, const void *x, const float *x_s
     // Only the twelve-scale profile uses the three-stage M8/N256 tile.
     if constexpr (kWarpGather) {
       return false;
-    } else if (tune_short_intermediate) {
-      return enqueue.template operator()<KernelProfile::kShortIntermediate>(nullptr, nullptr);
     } else {
+      // The M40 down path with short K already returned through TMA.
+      if constexpr (kGather || kM != 40) {
+        if (tune_short_intermediate)
+          return enqueue.template operator()<KernelProfile::kShortIntermediate>(nullptr, nullptr);
+      }
       return enqueue.template operator()<KernelProfile::kDefault>(nullptr, nullptr);
     }
   };

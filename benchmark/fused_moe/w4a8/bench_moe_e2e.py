@@ -16,17 +16,8 @@ from pathlib import Path
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
 import bench_humming_baseline as baseline
 from common import comparison, measure, raw_fp4_values
-from bench_humming_baseline import (
-    atomic_json,
-    build_runner,
-    gpu_snapshot,
-    package_version,
-    tensor_metadata,
-)
 import torch
 import torch.nn.functional as F
 import hpc
@@ -88,7 +79,7 @@ def full_reference(fixture, x, ids, probabilities, *, keep_stages=False):
 def all_passed(value):
     """Include nested cold/eager checks that the original outer gate omitted."""
     if isinstance(value, dict):
-        return all(value.get("passed", True) is not False and all_passed(v) for v in value.values())
+        return value.get("passed", True) is not False and all(all_passed(v) for v in value.values())
     if isinstance(value, (list, tuple)):
         return all(all_passed(v) for v in value)
     return True
@@ -100,9 +91,9 @@ def run_shape(runner, prepared, fixture, m, args):
     probabilities = fixture["topk_weights"][:m].cuda().contiguous()
     record = {
         "M": m,
-        "input": tensor_metadata(x),
-        "topk_ids": tensor_metadata(ids),
-        "topk_weights": tensor_metadata(probabilities),
+        "input": baseline.tensor_metadata(x),
+        "topk_ids": baseline.tensor_metadata(ids),
+        "topk_weights": baseline.tensor_metadata(probabilities),
         "timings": {},
         "numerical": {},
     }
@@ -194,14 +185,14 @@ def main():
         "fixture": {"path": str(args.fixture), "sha256": FIXTURE_SHA256},
         "dimensions": DIMENSIONS,
         "versions": {
-            n: package_version(n) for n in ("torch", "humming-kernels", "sglang", "triton")
+            n: baseline.package_version(n) for n in ("torch", "humming-kernels", "sglang", "triton")
         },
         "sources": {
             "hpc": hpc.__file__,
             "hpc_built_json": hpc.__built_json__,
             "humming_runner": baseline.hr.__file__,
         },
-        "gpu_before": gpu_snapshot(),
+        "gpu_before": baseline.gpu_snapshot(),
         "protocol": {
             "scope": "BF16 input + GPU Top-K IDs/weights -> GPU routing, 2 quantizations, 2 GEMMs, BF16 SiLU/multiply, weighted Top-K reduction; native forward workspace allocation included",
             "excluded": "router/Top-K selection, shared expert, communication, fixture I/O, weight preparation, JIT and warmup",
@@ -221,10 +212,10 @@ def main():
         },
         "measurements": [],
     }
-    atomic_json(args.output, result)
+    baseline.atomic_json(args.output, result)
     start = time.time()
     try:
-        runner, reference_weights, weight_metadata = build_runner(fixture)
+        runner, reference_weights, weight_metadata = baseline.build_runner(fixture)
         # The full reference decodes original canonical weights itself.
         del reference_weights
         prepared = {
@@ -236,12 +227,12 @@ def main():
         }
         result["weight_metadata"] = weight_metadata
         result["hpc_prepared_weights"] = {
-            name: [tensor_metadata(t) for t in values] for name, values in prepared.items()
+            name: [baseline.tensor_metadata(t) for t in values] for name, values in prepared.items()
         }
         for m in tokens:
             record = run_shape(runner, prepared, fixture, m, args)
             result["measurements"].append(record)
-            atomic_json(args.output, result)
+            baseline.atomic_json(args.output, result)
             print(
                 json.dumps({"M": m, "passed": record["passed"], "ratios": record.get("ratios")}),
                 flush=True,
@@ -257,9 +248,9 @@ def main():
         raise
     finally:
         result["elapsed_seconds"] = time.time() - start
-        result["gpu_after"] = gpu_snapshot()
+        result["gpu_after"] = baseline.gpu_snapshot()
         result["finished_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        atomic_json(args.output, result)
+        baseline.atomic_json(args.output, result)
 
 
 if __name__ == "__main__":
