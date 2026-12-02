@@ -58,7 +58,7 @@ Open Source Software Licensed under the Apache License, Version 2.0:
 1. Humming (https://github.com/vllm-project/humming), commit bb9f595d3.
 Adapted and modified the MXFP4-to-E4M3 decoder from
 include/humming/datatype/dequant_fused.cuh in
-src/group_gemm/sm90/cp_async/w4a8_operand.cuh.
+src/group_gemm/sm90/w4a8/operand.cuh.
 
                                  Apache License
                            Version 2.0, January 2004

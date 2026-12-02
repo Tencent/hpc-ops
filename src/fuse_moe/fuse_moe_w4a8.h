@@ -6,6 +6,8 @@
 #include <cuda_runtime_api.h>
 #include <stdint.h>
 
+#include "src/group_gemm/group_gemm_w4a8.h"
+
 namespace hpc {
 namespace fuse_moe {
 
@@ -19,12 +21,12 @@ struct W4A8MoeShape {
 
 struct W4A8MoePlan {
   int total_num_seq;
-  int tile_m;
+  group_gemm_cp_async::W4A8GemmPlan gate_up;
+  group_gemm_cp_async::W4A8GemmPlan down;
   int gate_up_num_tile_n;
   int down_num_tile_n;
   int gate_up_task_map_len;
   int down_task_map_len;
-  bool fuse_gate_up_quant;
 };
 
 // Views into per-call scratch storage owned by the entry point.

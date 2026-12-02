@@ -45,7 +45,7 @@ static torch::Tensor allocate_w4a8_workspace(const W4A8MoeShape &shape, const W4
   const auto down_input = reserve(rows * intermediate);
   const auto down_input_scale = reserve(rows * (intermediate / 128) * sizeof(float));
   const auto gate_up_output =
-      reserve(plan.fuse_gate_up_quant ? 0 : rows * (2 * intermediate) * sizeof(c10::BFloat16));
+      reserve(plan.gate_up.fuse_gate_up_quant ? 0 : rows * (2 * intermediate) * sizeof(c10::BFloat16));
   const auto down_output = reserve(rows * hidden * sizeof(c10::BFloat16));
   const auto row_indices = reserve(rows * sizeof(int));
   const auto topk_pos = reserve(rows * sizeof(int));
@@ -62,7 +62,7 @@ static torch::Tensor allocate_w4a8_workspace(const W4A8MoeShape &shape, const W4
   workspace.gate_up_input_scale = reinterpret_cast<float *>(base + gate_up_input_scale);
   workspace.down_input = base + down_input;
   workspace.down_input_scale = reinterpret_cast<float *>(base + down_input_scale);
-  workspace.gate_up_output = plan.fuse_gate_up_quant ? nullptr : base + gate_up_output;
+  workspace.gate_up_output = plan.gate_up.fuse_gate_up_quant ? nullptr : base + gate_up_output;
   workspace.down_output = base + down_output;
   workspace.row_indices = reinterpret_cast<int *>(base + row_indices);
   workspace.topk_pos = reinterpret_cast<int *>(base + topk_pos);
@@ -150,6 +150,7 @@ torch::Tensor fuse_moe_w4a8_entry(const torch::Tensor &x, const torch::Tensor &w
   if (shape.num_seq == 0) return y;
   W4A8MoePlan plan{};
   HPC_ARCH_DISPATCH("fuse_moe_w4a8", 90, plan = make_w4a8_moe_plan(shape));
+  TORCH_CHECK(plan.gate_up.tile_m > 0, "invalid W4A8 GEMM plan");
   W4A8MoeWorkspace workspace{};
   const auto workspace_storage = allocate_w4a8_workspace(shape, plan, x.options(), workspace);
   auto stream = at::cuda::getCurrentCUDAStream(x.get_device());

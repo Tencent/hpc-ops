@@ -125,8 +125,9 @@ def _assert_reference(actual, reference):
         (129, 8),
         (1024, 8),
         (2048, 8),
-        pytest.param(4095, 8, id="before-w2-tma"),
-        pytest.param(4096, 8, id="w2-tma"),
+        pytest.param(512, 8, id="before-w2-tma"),
+        pytest.param(513, 8, id="first-w2-tma"),
+        (4096, 8),
     ],
 )
 def test_w4a8_moe_original_mxfp4_reference(moe_case, m, top_k):
@@ -163,7 +164,7 @@ def test_w4a8_moe_full_relative_exponent_range(moe_case):
 
 
 @requires_sm90
-@pytest.mark.parametrize("m", [1, 16, 64, 256, 1024])
+@pytest.mark.parametrize("m", [1, 8, 11, 16, 64, 128, 129, 256, 1024])
 def test_w4a8_moe_graph_updates_routes_and_reuses_output(moe_case, m):
     arguments, raw = moe_case(m, 8)
     x, *_, ids, weights = arguments
@@ -186,6 +187,10 @@ def test_w4a8_moe_graph_updates_routes_and_reuses_output(moe_case, m):
         else torch.arange(8, device=ids.device, dtype=torch.int32)
     ).expand_as(ids)
     routes = [distributed, concentrated] * 2
+    if m == 11:
+        # Changing the active expert count on replay exercises both W13 tail tile widths.
+        partial = distributed.remainder(64)
+        routes = [distributed, partial, concentrated, partial]
     if m == 1024:
         skewed = distributed.clone()
         donors = (skewed.flatten() >= 128).nonzero().flatten()[:162]
@@ -264,7 +269,14 @@ def hy4_moe_case():
 @requires_sm90
 @pytest.mark.parametrize(
     "m",
-    [pytest.param(1, id="unfused"), pytest.param(6, id="fused"), pytest.param(257, id="m40-tile")],
+    [
+        pytest.param(1, id="unfused"),
+        pytest.param(6, id="fused"),
+        pytest.param(16, id="paired-down"),
+        pytest.param(32, id="m8-tile-limit"),
+        pytest.param(33, id="first-m16-tile"),
+        pytest.param(257, id="m40-tile"),
+    ],
 )
 def test_w4a8_hy4_clamped_moe(hy4_moe_case, m):
     get, raw, expert_lookup = hy4_moe_case
@@ -277,11 +289,23 @@ def test_w4a8_hy4_clamped_moe(hy4_moe_case, m):
 
 
 @requires_sm90
+def test_w4a8_hy4_clamped_top4(hy4_moe_case):
+    get, raw, expert_lookup = hy4_moe_case
+    full = get(24)
+    ids = full[-2][:, :4].contiguous()
+    weights = full[-1][:, :4].contiguous()
+    weights = weights / weights.sum(-1, keepdim=True)
+    arguments = (*full[:-2], ids, weights)
+    reference = _reference(arguments, raw, swiglu_limit=10.0, expert_lookup=expert_lookup)
+    _assert_reference(hpc.fuse_moe_w4a8(*arguments, swiglu_limit=10.0), reference)
+
+
+@requires_sm90
 @pytest.mark.parametrize(
     "m",
     [
-        pytest.param(2047, id="before-tma"),
-        pytest.param(2048, id="at-tma-threshold"),
+        pytest.param(256, id="before-tma"),
+        pytest.param(257, id="at-tma-threshold"),
         pytest.param(2049, id="tma-partial-tile"),
     ],
 )
@@ -293,7 +317,18 @@ def test_w4a8_hy4_tma_boundary(hy4_moe_case, m):
 
 
 @requires_sm90
-@pytest.mark.parametrize("m", [pytest.param(129, id="cp-async"), pytest.param(2048, id="tma")])
+@pytest.mark.parametrize(
+    "m",
+    [
+        pytest.param(6, id="standalone-quant"),
+        pytest.param(16, id="paired-down"),
+        pytest.param(32, id="m8-tile-limit"),
+        pytest.param(64, id="m16-tile"),
+        pytest.param(129, id="cp-async"),
+        pytest.param(257, id="first-m40-tma"),
+        pytest.param(2048, id="tma"),
+    ],
+)
 def test_w4a8_hy4_clamped_graph_updates_high_expert_routes(hy4_moe_case, m):
     get, raw, expert_lookup = hy4_moe_case
     arguments = get(m)
@@ -315,11 +350,21 @@ def test_w4a8_hy4_clamped_graph_updates_high_expert_routes(hy4_moe_case, m):
     # The last expert gets a single row at the end of the grouped activation buffer.
     single_row_tail = high.clone()
     single_row_tail[:-1, -1] = 0
-    for route in (mixed, high, single_row_tail, mixed):
+    routes = [mixed, high, single_row_tail, mixed]
+    if m <= 64 or m == 257:
+        masked = mixed.clone()
+        masked[::2, 1::2] = -1
+        routes.extend((masked, torch.full_like(masked, -1), mixed))
+
+    for route in routes:
         ids.copy_(route)
         x.copy_(x.roll(1, -1))
         weights.copy_(weights.roll(1, -1))
-        reference = _reference(arguments, raw, swiglu_limit=10.0, expert_lookup=expert_lookup)
+        invalid = route < 0
+        reference_arguments = (*arguments[:-2], route.masked_fill(invalid, 0),
+                               weights.masked_fill(invalid, 0))
+        reference = _reference(reference_arguments, raw, swiglu_limit=10.0,
+                               expert_lookup=expert_lookup)
         eager = hpc.fuse_moe_w4a8(*arguments, swiglu_limit=10.0)
         output.fill_(float("nan"))
         graph.replay()
@@ -384,6 +429,8 @@ def test_w4a8_moe_rejects_invalid_clamp(moe_case):
         (1, 256, 256, 1, 3),
         pytest.param(63, 512, 2048, 3, 171, id="odd-experts-and-top-k"),
         pytest.param(1, 256, 256, 1, 4097, id="short-k-large-m"),
+        pytest.param(17, 1536, 512, 8, 513, id="w2-tma-i512"),
+        pytest.param(17, 2048, 1536, 8, 513, id="w2-tma-i1536"),
     ],
 )
 def test_w4a8_moe_other_shapes(num_experts, hidden, intermediate, top_k, m):
