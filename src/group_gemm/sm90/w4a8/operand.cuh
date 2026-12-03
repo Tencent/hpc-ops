@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <type_traits>
 
 #include "cute/tensor.hpp"
 #include "cutlass/arch/barrier.h"
@@ -93,12 +94,15 @@ __device__ __forceinline__ uint2 decode_fp4x8(uint32_t packed, uint32_t exponent
 // One logical N64 panel for the calling warpgroup, across the complete K128.
 // Fragment shape is (16,1,4), so each K32 slice is a rank-2 MMA A operand.
 // kPanel is the compile-time fragment repetition, not the physical N64 index.
-template <class Config, int kPanel, bool kCached, class Fragment>
+template <class Config, int kPanel, bool kCached, class Fragment, class Issue = decltype(nullptr)>
 __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight,
                                                     const uint8_t *shared_relative,
                                                     Fragment &fragment, int thread,
-                                                    const uint32_t *cached) {
+                                                    const uint32_t *cached,
+                                                    const Issue &issue = nullptr) {
   static_assert(kPanel >= 0 && kPanel < Config::kPanelsPerWarpGroup);
+  constexpr bool kIssuePerSlice = !std::is_same_v<Issue, decltype(nullptr)>;
+  constexpr bool kVectorScales = Config::kTileM == 40 || kIssuePerSlice;
   auto registers = cute::recast<uint32_t>(fragment);
   const int local_thread = thread % 128;
   const int tile = thread / 128 + kPanel * Config::kWarpGroups;
@@ -106,14 +110,14 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
   const uint32_t scale_address = static_cast<uint32_t>(
       __cvta_generic_to_shared(shared_relative + tile * 256 + scale_pair * 8));
   [[maybe_unused]] uint2 scale_words;
-  if constexpr (Config::kTileM == 40) {
+  if constexpr (kVectorScales) {
     asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];"
                  : "=r"(scale_words.x), "=r"(scale_words.y)
                  : "r"(scale_address)
                  : "memory");
   }
-#pragma unroll
-  for (int plane = 0; plane < 2; ++plane) {
+  auto decode_plane = [&](auto plane_index) {
+    const int plane = plane_index;
     uint4 packed;
     if constexpr (kCached)
       packed = {cached[plane * 4], cached[plane * 4 + 1], cached[plane * 4 + 2],
@@ -122,14 +126,14 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
       packed = reinterpret_cast<const uint4 *>(
           shared_weight)[(plane * (Config::kTileN / 64) + tile) * 128 + local_thread];
     const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
+    auto decode_slice = [&](auto half_index) {
+      const int half = half_index;
       const int ik = plane * 2 + half;
       uint32_t scales;
-      if constexpr (Config::kTileM == 40) {
+      if constexpr (kVectorScales) {
         scales = ((plane == 0 ? scale_words.x : scale_words.y) >> (half * 16)) & 0xffffu;
       } else {
-        // Same packed bytes; keep small-M scale lifetime local to this K32 slice.
+        // Keep the scale lifetime local to this K32 slice.
         uint16_t scale_pair_value;
         asm volatile("ld.shared.u16 %0, [%1];"
                      : "=h"(scale_pair_value)
@@ -143,7 +147,22 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
       registers(1, 0, ik) = second.x;
       registers(2, 0, ik) = first.y;
       registers(3, 0, ik) = second.y;
+      if constexpr (kIssuePerSlice) {
+        issue(cute::Int<decltype(plane_index)::value * 2 + decltype(half_index)::value>{});
+      }
+    };
+    if constexpr (kIssuePerSlice) {
+      cute::for_each(cute::make_seq<2>{}, decode_slice);
+    } else {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) decode_slice(half);
     }
+  };
+  if constexpr (kIssuePerSlice) {
+    cute::for_each(cute::make_seq<2>{}, decode_plane);
+  } else {
+#pragma unroll
+    for (int plane = 0; plane < 2; ++plane) decode_plane(plane);
   }
 }
 

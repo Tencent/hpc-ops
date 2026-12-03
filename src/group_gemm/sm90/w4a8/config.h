@@ -19,9 +19,11 @@ CUTE_HOST_DEVICE constexpr auto select_rs_mma() {
     return cute::SM90_64x16x32_F32E4M3E4M3_RS_TN<>{};
   } else if constexpr (kTileM == 32) {
     return cute::SM90_64x32x32_F32E4M3E4M3_RS_TN<>{};
-  } else {
-    static_assert(kTileM == 40);
+  } else if constexpr (kTileM == 40) {
     return cute::SM90_64x40x32_F32E4M3E4M3_RS_TN<>{};
+  } else {
+    static_assert(kTileM == 48);
+    return cute::SM90_64x48x32_F32E4M3E4M3_RS_TN<>{};
   }
 }
 
@@ -71,7 +73,7 @@ struct KernelSchedule {
   ActivationLoad activation = ActivationLoad::kPerStage;
   bool prefetch_common_scale = false;
   bool overlap_panels = false;
-  bool narrow_m40_tail = false;
+  bool narrow_large_m_tail = false;
   int k_unroll = 1;
   int min_blocks = 2;
 };
@@ -84,6 +86,7 @@ enum class KernelProfile {
   kTwelveScalesPaired,
   kShortDownDynamicN,
   kTwelveScaleDownDynamicN,
+  kShortIntermediatePaired,
 };
 
 constexpr int kShortHidden = 2048;
@@ -97,22 +100,25 @@ constexpr KernelSchedule kernel_schedule() {
   constexpr int kN = Config::kTileN;
   constexpr bool kWideM8 = kGather && kM == 8 && kN == 256;
   constexpr bool kWarpGather = kWideM8 && Config::kStage == kThreeStageGateUp;
+  constexpr bool kWarpGatherM16 = kGather && kM == 16 && kN == 512;
   constexpr int kDefaultMinBlocks = kWideM8 ? 3 : 2;
   constexpr bool kDynamicN = Profile == KernelProfile::kShortDownDynamicN ||
                              Profile == KernelProfile::kTwelveScaleDownDynamicN;
   static_assert(!kDynamicN || (!kGather && kTma));
   if constexpr (Profile == KernelProfile::kShortIntermediate ||
-                Profile == KernelProfile::kShortDownDynamicN) {
+                Profile == KernelProfile::kShortDownDynamicN ||
+                Profile == KernelProfile::kShortIntermediatePaired) {
     constexpr bool kGroupedScales = !kGather && kM <= 16;
     return {
         .fixed_n = kDynamicN ? 0 : (kGather ? 2 * kShortIntermediate : kShortHidden),
         .fixed_k = kGather ? kShortHidden : kShortIntermediate,
         .activation = kTma             ? ActivationLoad::kTmaSingleTile
-                      : kGroupedScales ? ActivationLoad::kGroupedRowScales
+                      : kGroupedScales ? (kM == 16 ? ActivationLoad::kGroupedMathRows
+                                                   : ActivationLoad::kGroupedRowScales)
                                        : ActivationLoad::kPerStage,
         .prefetch_common_scale = kM == 8 || kGroupedScales,
-        .overlap_panels = kTma,
-        .narrow_m40_tail = kM == 40,
+        .overlap_panels = kTma || Profile == KernelProfile::kShortIntermediatePaired,
+        .narrow_large_m_tail = kM >= 40,
         .k_unroll = kGather && kM == 8 && (kN == 128 || kN == 256) ? 4 : 1,
         .min_blocks = kDefaultMinBlocks,
     };
@@ -120,18 +126,20 @@ constexpr KernelSchedule kernel_schedule() {
   if constexpr (Profile == KernelProfile::kTwelveScales ||
                 Profile == KernelProfile::kTwelveScalesPaired ||
                 Profile == KernelProfile::kTwelveScaleDownDynamicN) {
-    if constexpr (kGather && kM == 40) return {.narrow_m40_tail = true};
+    if constexpr (kGather && kM >= 40) return {.narrow_large_m_tail = true};
     constexpr bool kPaired = Profile == KernelProfile::kTwelveScalesPaired;
-    constexpr auto kCopy = !kGather      ? ActivationLoad::kGroupedMathRows
-                           : kWarpGather ? ActivationLoad::kWarpGatherRowScales
-                                         : ActivationLoad::kIndexedRowScales;
+    constexpr auto kCopy = !kGather                          ? ActivationLoad::kGroupedMathRows
+                           : (kWarpGather || kWarpGatherM16) ? ActivationLoad::kWarpGatherRowScales
+                                                             : ActivationLoad::kIndexedRowScales;
     return {
         .fixed_n = kDynamicN ? 0 : (kGather ? 2 * kTwelveScaleWidth : kTwelveScaleWidth),
         .fixed_k = kTwelveScaleWidth,
         .activation = kTma ? ActivationLoad::kTmaRing : kCopy,
-        .overlap_panels = kPaired,
-        .narrow_m40_tail = kTma,
-        .k_unroll = !kTma && (!kGather || kM == 8) ? 4 : 1,
+        .overlap_panels = kPaired || (!kGather && kM == 16 && kN == 128),
+        .narrow_large_m_tail = kTma,
+        .k_unroll = (kWarpGather || kWarpGatherM16)  ? Config::kStage
+                    : !kTma && (!kGather || kM == 8) ? 4
+                                                     : 1,
         .min_blocks = kPaired       ? 5
                       : kWarpGather ? 4
                                     : kDefaultMinBlocks,

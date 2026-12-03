@@ -14,7 +14,7 @@ namespace group_gemm_cp_async {
 namespace kernels {
 
 template <class Config, bool kGather, KernelSchedule Schedule, class TmaA, class TmaAS,
-          bool kSingleTask = false>
+          bool kSingleTask = false, bool kWaitRouting = true>
 __device__ __forceinline__ void group_gemm_w4a8_work(
     void *__restrict__ output, const void *__restrict__ input,
     const float *__restrict__ input_scale, const int32_t *__restrict__ weight,
@@ -32,7 +32,9 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
   constexpr int kN = Config::kTileN;
   constexpr int kK = Config::kTileK;
   constexpr int kStages = Config::kStage;
-  constexpr bool kPrefetchWeight = !kGather && kM == 8;
+  constexpr bool kPrefetchWeight =
+      (!kGather && kM == 8) || (kGather && kM == 16 && kN == 512 && Schedule.fixed_k >= 16 * kK);
+  constexpr bool kIssueK32Early = kGather && kM >= 40 && Schedule.fixed_k == kShortHidden;
   constexpr bool kPairedGateUp = kGather && kN >= 256;
   static_assert(!kPairedGateUp || ((kN == 256 || kN == 512) && Config::kThreads == 256));
   constexpr bool kTmaInput = !std::is_same_v<TmaA, decltype(nullptr)>;
@@ -51,14 +53,14 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
   constexpr bool kRowMajorAS = Schedule.activation != ActivationLoad::kPerStage;
   constexpr int kScaleGroups = Schedule.fixed_k / 128;
   static_assert(Schedule.activation == ActivationLoad::kPerStage || kScaleGroups >= kStages);
-  static_assert(!kPairedPanels || (kGroupedMathRows && kM == 8 && kN == 128 && kStages == 4 &&
-                                   Config::kThreads == 128));
+  static_assert(!kPairedPanels || ((kGroupedMathRows || kVectorAS) && (kM == 8 || kM == 16) &&
+                                   kN == 128 && kStages == 4 && Config::kThreads == 128));
   static_assert(!kVectorAS || kScaleGroups == 4);
   static_assert(kTmaInput == (kTmaRing || Schedule.activation == ActivationLoad::kTmaSingleTile));
   const int n = Schedule.fixed_n != 0 ? Schedule.fixed_n : problem_n;
   const int k = Schedule.fixed_k != 0 ? Schedule.fixed_k : problem_k;
   static_assert(kStages >= 2);
-  static_assert(!kTmaInput || (!kGather && kM == 40 && kN == 256 && kStages == 512 / kK));
+  static_assert(!kTmaInput || (!kGather && kM >= 40 && kN == 256 && kStages == 512 / kK));
   static_assert(!kTmaInput || Config::shm_y <= 2 * Config::kPackedStageBytes);
   static_assert(!kTmaRing || (kScaleGroups > kStages && kScaleGroups % kStages == 0));
   static_assert(!kTmaInput || kTmaRing || kScaleGroups == kStages);
@@ -98,7 +100,7 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
   if constexpr (kTmaInput) tma.initialize();
 
   // Routing metadata and grouped input must be visible before the first task or TMA read.
-  if constexpr (!kSingleTask) cudaGridDependencySynchronize();
+  if constexpr (!kSingleTask && kWaitRouting) cudaGridDependencySynchronize();
   if constexpr (kTmaInput) tma.prefetch_task(task_map, cu_seqlens, task_map_len, block, 0, kStages);
 
   while (true) {
@@ -165,7 +167,7 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
         }
       };
       if constexpr (!kTmaInput) {
-        constexpr int kPrefillStages = kStages - (kM == 40 ? 1 : 0);
+        constexpr int kPrefillStages = kStages - (kM >= 40 ? 1 : 0);
 #pragma unroll
         for (int stage = 0; stage < kPrefillStages; ++stage) prefetch(stage, stage);
       }
@@ -181,7 +183,7 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
         }
       };
 
-      if constexpr (!kTmaInput && kM != 40) {
+      if constexpr (!kTmaInput && kM < 40) {
         cp_async_wait<kStages - 1>();
         __syncthreads();
       }
@@ -192,7 +194,7 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
       for (int tile = 0; tile < num_k; ++tile) {
         if constexpr (kTmaInput) {
           tma.wait(stage);
-        } else if constexpr (kM == 40) {
+        } else if constexpr (kM >= 40) {
           cp_async_wait<kStages - 2>();
           __syncthreads();
         }
@@ -240,16 +242,31 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
           promote(Int<1>{}, scale_tile, next_partial);
         } else {
           cute::for_each(make_seq<Config::kPanelsPerWarpGroup>{}, [&](auto panel) {
-            w4a8_detail::decode_weight_panel<Config, decltype(panel)::value, kPrefetchWeight>(
-                packed, scales, decoded_weight, threadIdx.x, raw_weight.data());
-            if constexpr (kPrefetchWeight &&
-                          decltype(panel)::value + 1 < Config::kPanelsPerWarpGroup) {
-              load_raw(packed, Int<decltype(panel)::value + 1>{});
-              warpgroup_fence_operand(raw_weight);
+            if constexpr (kIssueK32Early) {
+              auto issue_slice = [&](auto slice) {
+                auto fragment = decoded_weight(_, _, slice);
+                warpgroup_fence_operand(fragment);
+                warpgroup_fence_operand(partial);
+                warpgroup_arrive();
+                mma.accumulate_ =
+                    decltype(slice)::value == 0 ? GMMA::ScaleOut::Zero : GMMA::ScaleOut::One;
+                gemm(mma, fragment, a_fragment(_, _, slice), partial);
+              };
+              w4a8_detail::decode_weight_panel<Config, decltype(panel)::value, false>(
+                  packed, scales, decoded_weight, threadIdx.x, nullptr, issue_slice);
+              warpgroup_commit_batch();
+            } else {
+              w4a8_detail::decode_weight_panel<Config, decltype(panel)::value, kPrefetchWeight>(
+                  packed, scales, decoded_weight, threadIdx.x, raw_weight.data());
+              if constexpr (kPrefetchWeight &&
+                            decltype(panel)::value + 1 < Config::kPanelsPerWarpGroup) {
+                load_raw(packed, Int<decltype(panel)::value + 1>{});
+                warpgroup_fence_operand(raw_weight);
+              }
+              issue(decoded_weight, partial);
             }
-            issue(decoded_weight, partial);
             if constexpr (!kTmaInput && decltype(panel)::value + 1 == Config::kPanelsPerWarpGroup) {
-              if constexpr (kM == 40) {
+              if constexpr (kM >= 40) {
                 prefetch(tile + kStages - 1, stage == 0 ? kStages - 1 : stage - 1);
               } else if (tile + 1 < num_k) {
                 cp_async_wait<kStages - 2>();
@@ -263,7 +280,7 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
           });
         }
         if constexpr (kTmaInput) tma.finish_stage(expert, row_base, n_base, tile, stage);
-        if constexpr (!kTmaInput && kM != 40) {
+        if constexpr (!kTmaInput && kM < 40) {
           if (tile + 1 < num_k) {
             __syncthreads();
             prefetch(tile + kStages, stage);
@@ -308,14 +325,14 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
       __syncthreads();
       if constexpr (kTmaInput) tma.prefetch_task(task_map, cu_seqlens, task_map_len, block, 0, 2);
       if constexpr (kPairedGateUp) {
-        fuse_moe::w4a8_kernels::quantize_paired_gateup<kM, kN>(
+        fuse_moe::w4a8_kernels::quantize_paired_gateup<kM, kN, kIssueK32Early ? 8 : 4>(
             math_c, static_cast<__nv_fp8_e4m3 *>(output), output_scale, row_base,
             valid_rows - tile_m * kM, tile_n, n / 2, swiglu_limit);
-      } else if constexpr (kM == 8 && kN == 128) {
+      } else if constexpr (kMathM == 8 && kN == 128 && Config::kThreads == 128) {
         // Assign each output lane one aligned 16-byte segment of one row.
         constexpr int kValues = sizeof(uint4) / sizeof(Tout);
         constexpr int kLanesPerRow = kN / kValues;
-        static_assert(kMathM == kM && kM * kLanesPerRow == Config::kThreads);
+        static_assert(kMathM * kLanesPerRow == Config::kThreads);
         const int row = threadIdx.x / kLanesPerRow;
         const int col = (threadIdx.x % kLanesPerRow) * kValues;
         if (row < valid_rows - tile_m * kM) {
@@ -352,22 +369,22 @@ __device__ __forceinline__ void group_gemm_w4a8_work(
       if constexpr (kTmaInput)
         tma.prefetch_task(task_map, cu_seqlens, task_map_len, block, 2, kStages);
     };
-    if constexpr (Schedule.narrow_m40_tail && kM == 40) {
-      // Keep the 40-row TMA geometry and narrow only the warpgroup math.
+    if constexpr (Schedule.narrow_large_m_tail && kM >= 40) {
+      // Keep the planned operand layout and narrow only the warpgroup math.
       const int remaining_rows = valid_rows - tile_m * kM;
       if (remaining_rows <= 16)
         run_math(Int<16>{});
       else if (remaining_rows <= 32)
         run_math(Int<32>{});
       else
-        run_math(Int<40>{});
-    } else if constexpr (kGather && kM == 40) {
+        run_math(Int<kM>{});
+    } else if constexpr (kGather && kM >= 40) {
       const int remaining_rows = valid_rows - tile_m * kM;
       const int tile_rows = remaining_rows < kM ? remaining_rows : kM;
       if (tile_rows <= 32)
         run_math(Int<32>{});
       else
-        run_math(Int<40>{});
+        run_math(Int<kM>{});
     } else if constexpr (kM == 16) {
       const int remaining_rows = valid_rows - tile_m * kM;
       const int tile_rows = remaining_rows < kM ? remaining_rows : kM;
@@ -407,6 +424,43 @@ __global__ void __launch_bounds__(
       tma_as, 0, 0);
 }
 
+// The device histogram selects which tiling owns the maps.
+template <class Config, bool kGather, KernelProfile Profile, class TmaA, class TmaAS,
+          bool kSeparateGateCount = false, bool kAlternateTile = (Config::kTileM != 16)>
+__global__ void __launch_bounds__(
+    Config::kThreads,
+    (kernel_schedule<Config, kGather, Profile, !std::is_same_v<TmaA, decltype(nullptr)>>()
+         .min_blocks))
+    group_gemm_w4a8_adaptive_kernel(
+        void *__restrict__ output, const void *__restrict__ input,
+        const float *__restrict__ input_scale, const int32_t *__restrict__ weight,
+        const uint8_t *__restrict__ relative, const float *__restrict__ common_scale,
+        const int *__restrict__ row_indices, const int *__restrict__ seqlens,
+        const int *__restrict__ cu_seqlens, const int4 *__restrict__ task_map,
+        const int *__restrict__ selected_tile_count, int source_rows, int problem_n, int problem_k,
+        float *__restrict__ output_scale, float swiglu_limit, const __grid_constant__ TmaA tma_a,
+        const __grid_constant__ TmaAS tma_as) {
+  constexpr auto schedule =
+      kernel_schedule<Config, kGather, Profile, !std::is_same_v<TmaA, decltype(nullptr)>>();
+  cudaGridDependencySynchronize();
+  const int tile_count = *selected_tile_count;
+  int active_tiles = kAlternateTile ? -tile_count : tile_count;
+  if constexpr (kSeparateGateCount) {
+    // The sign selected the active kernel, so leave inactive values negative.
+    if (active_tiles > 0) active_tiles %= w4a8_detail::kAdaptiveTileCountRadix;
+  }
+  const int task_count = active_tiles * (problem_n / Config::kTileN);
+  if (blockIdx.x >= task_count || task_count <= 0) {
+    cudaTriggerProgrammaticLaunchCompletion();
+    return;
+  }
+
+  group_gemm_w4a8_work<Config, kGather, schedule, TmaA, TmaAS, false, false>(
+      output, input, input_scale, weight, relative, common_scale, row_indices, seqlens, cu_seqlens,
+      task_map, task_count, source_rows, problem_n, problem_k, output_scale, swiglu_limit, tma_a,
+      tma_as, 0, 0);
+}
+
 using W13WideConfig = w4a8_detail::W4A8GemmConfig<cutlass::bfloat16_t, 8, 128, 128, 4>;
 using W13NarrowConfig = w4a8_detail::W4A8GemmConfig<cutlass::bfloat16_t, 8, 64, 128, 4>;
 constexpr KernelSchedule kSplitGateUpSchedule{.fixed_n = 2 * kShortIntermediate,
@@ -423,12 +477,16 @@ __global__ void __launch_bounds__(128, 5) group_gemm_w4a8_w13_tail_n64_kernel(
     const uint8_t *__restrict__ relative, const float *__restrict__ common_scale,
     const int *__restrict__ row_indices, const int *__restrict__ seqlens,
     const int *__restrict__ cu_seqlens, const int4 *__restrict__ task_map, int task_map_len,
-    int source_rows, int wave) {
+    int source_rows, int wave, int sm_count) {
   cudaGridDependencySynchronize();
   const int block = blockIdx.x;
   int task = block;
   int half = -1;
-  if (block >= wave) {
+  if (task_map[sm_count].x < 0) {
+    // Give each N64 half a CTA when fewer tasks than SMs are live.
+    task = block / 2;
+    half = block % 2;
+  } else if (block >= wave) {
     // A valid entry past one and a half waves means splitting every tail
     // task could overfill the second wave. The producer packs valid entries first.
     const int probe = wave + wave / 2;
@@ -452,6 +510,40 @@ __global__ void __launch_bounds__(128, 5) group_gemm_w4a8_w13_tail_n64_kernel(
                                                   nullptr, 0.f, nullptr, nullptr, task, half);
   }
   cudaTriggerProgrammaticLaunchCompletion();
+}
+
+using W2WideConfig = w4a8_detail::W4A8GemmConfig<cutlass::bfloat16_t, 8, 128, 128, 4>;
+using W2NarrowConfig = w4a8_detail::W4A8GemmConfig<cutlass::bfloat16_t, 8, 64, 128, 4>;
+constexpr auto kWideDownSchedule =
+    kernel_schedule<W2WideConfig, false, KernelProfile::kShortIntermediatePaired, false>();
+constexpr auto kSplitDownSchedule =
+    kernel_schedule<W2NarrowConfig, false, KernelProfile::kShortIntermediate, false>();
+static_assert(W2WideConfig::kThreads == 128 && W2NarrowConfig::kThreads == 128);
+static_assert(shared_memory_bytes<W2NarrowConfig>(kSplitDownSchedule) <=
+              shared_memory_bytes<W2WideConfig>(kWideDownSchedule));
+
+__global__ void __launch_bounds__(128, kWideDownSchedule.min_blocks)
+    group_gemm_w4a8_w2_split_n64_kernel(
+        void *__restrict__ output, const void *__restrict__ input,
+        const float *__restrict__ input_scale, const int32_t *__restrict__ weight,
+        const uint8_t *__restrict__ relative, const float *__restrict__ common_scale,
+        const int *__restrict__ seqlens, const int *__restrict__ cu_seqlens,
+        const int4 *__restrict__ task_map, int task_map_len, int source_rows, int split_limit) {
+  cudaGridDependencySynchronize();
+  if (task_map[split_limit].x < 0) {
+    const int block = blockIdx.x;
+    group_gemm_w4a8_work<W2NarrowConfig, false, kSplitDownSchedule, decltype(nullptr),
+                         decltype(nullptr), true>(
+        output, input, input_scale, weight, relative, common_scale, nullptr, seqlens, cu_seqlens,
+        task_map, task_map_len, source_rows, 0, 0, nullptr, 0.f, nullptr, nullptr, block / 2,
+        block % 2);
+    cudaTriggerProgrammaticLaunchCompletion();
+  } else {
+    group_gemm_w4a8_work<W2WideConfig, false, kWideDownSchedule, decltype(nullptr),
+                         decltype(nullptr), false, false>(
+        output, input, input_scale, weight, relative, common_scale, nullptr, seqlens, cu_seqlens,
+        task_map, task_map_len, source_rows, 0, 0, nullptr, 0.f, nullptr, nullptr, 0, 0);
+  }
 }
 
 }  // namespace kernels

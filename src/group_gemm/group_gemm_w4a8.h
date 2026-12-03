@@ -17,6 +17,9 @@ inline constexpr int kMaxRowCount = (1 << kRowCountBits) - 1;
 inline constexpr int kMaxFirstRow = kMaxRowCount >> 1;
 inline constexpr int kNoRowBounds = 0;
 
+// Narrow gate routing packs its gate and down tile counts in separate fields.
+inline constexpr int kAdaptiveTileCountRadix = 1 << 10;
+
 __host__ __device__ constexpr int pack_down_task_rows(int first, int rows) {
   return first >= 0 && first <= kMaxFirstRow && rows > 0 && rows <= kMaxRowCount
              ? (first << kRowCountBits) | rows
@@ -40,9 +43,11 @@ struct W4A8GemmPlan {
     kGateM8N256ThreeStage,
     kGateM16,
     kGateM40,
+    kGateM48,
     kDownM8,
     kDownM16,
     kDownM40,
+    kDownM48,
   };
 
   Tile tile;
@@ -51,7 +56,7 @@ struct W4A8GemmPlan {
   bool fuse_gate_up_quant;
 };
 
-// No GPU contents read. Both MoE GEMMs share tile_m for the same expanded_rows.
+// No GPU contents read. Gate/up and down can select different tile heights.
 // Gate/up uses N=2*I, K=H and down uses N=H, K=I. H and I are multiples of 256.
 // Unsupported dimensions return an empty plan. Gate/up can use the original token count.
 W4A8GemmPlan group_gemm_w4a8_plan(int expanded_rows, int n, int k, bool gate_up,
@@ -70,13 +75,12 @@ W4A8GemmPlan group_gemm_w4a8_plan(int expanded_rows, int n, int k, bool gate_up,
 // (tile_n>=256): output is FP8 [output_rows,N/2] and output_scale must
 // point to FP32 [output_rows,N/256]. Other plans require output_scale=nullptr.
 // swiglu_limit applies to the paired gate/up epilogue.
-bool group_gemm_w4a8_scatter_async(void *output, const void *x, const float *x_scale,
-                                   const void *w4, const uint8_t *relative,
-                                   const float *common_scale, const int *row_indices,
-                                   const int *seqlens, const int *cu_seqlens, const void *task_map,
-                                   int task_map_len, int source_rows, int output_rows, int n, int k,
-                                   cudaStream_t stream, float *output_scale, float swiglu_limit,
-                                   const W4A8GemmPlan &plan);
+bool group_gemm_w4a8_scatter_async(
+    void *output, const void *x, const float *x_scale, const void *w4, const uint8_t *relative,
+    const float *common_scale, const int *row_indices, const int *seqlens, const int *cu_seqlens,
+    const void *task_map, int task_map_len, int source_rows, int output_rows, int n, int k,
+    cudaStream_t stream, float *output_scale, float swiglu_limit, const W4A8GemmPlan &plan,
+    const int *selected_tile_count = nullptr, bool separate_gate_count = false);
 
 // Down uses grouped input and writes grouped BF16 [output_rows,N].
 bool group_gemm_w4a8_multistage_async(void *output, const void *x, const float *x_scale,
@@ -84,7 +88,8 @@ bool group_gemm_w4a8_multistage_async(void *output, const void *x, const float *
                                       const float *common_scale, const int *seqlens,
                                       const int *cu_seqlens, const void *task_map, int task_map_len,
                                       int source_rows, int output_rows, int n, int k,
-                                      cudaStream_t stream, const W4A8GemmPlan &plan);
+                                      cudaStream_t stream, const W4A8GemmPlan &plan,
+                                      const int *selected_tile_count = nullptr);
 
 }  // namespace group_gemm_cp_async
 }  // namespace hpc

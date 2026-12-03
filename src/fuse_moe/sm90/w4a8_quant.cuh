@@ -62,13 +62,13 @@ __device__ __forceinline__ void apply_swiglu_bf16(vec_t<float, kValues> &gate,
 // Paired C stores BF16 gate then up, each TileN/2 columns wide.
 // The caller completes R2S and a CTA barrier first, and retains a CTA barrier
 // after this helper before persistent-task reuse. There are exactly 8 warps.
-template <int kTaskM, int kTileN, class SharedC>
+template <int kTaskM, int kTileN, int kValues, class SharedC>
 __device__ __forceinline__ void quantize_paired_gateup(const SharedC &c, __nv_fp8_e4m3 *middle,
                                                        float *middle_scale, int row_base,
                                                        int valid_rows, int tile_n,
                                                        int intermediate_size, float swiglu_limit) {
-  static_assert((kTaskM == 8 || kTaskM == 16 || kTaskM == 40) && (kTileN == 256 || kTileN == 512));
-  constexpr int kValues = 4;
+  static_assert((kTaskM == 8 || kTaskM == 16 || kTaskM == 40 || kTaskM == 48) &&
+                (kTileN == 256 || kTileN == 512));
   constexpr int kHalfN = kTileN / 2;
   constexpr int kGroupsPerTile = kTileN / 256;
   constexpr int kLanes = 128 / kValues;
@@ -79,7 +79,7 @@ __device__ __forceinline__ void quantize_paired_gateup(const SharedC &c, __nv_fp
     const int group128 = group % kGroupsPerTile;
     const int column = group128 * 128 + lane * kValues;
     // A smaller adaptive math tile writes only the valid row prefix.
-    // This predicate is warp-uniform, preserving the full-mask reduction.
+    // The row predicate is uniform across all lanes in a quantization group.
     if (local_row < valid_rows) {
       auto values = to<float>(load<__nv_bfloat162, kValues / 2>(&c(column, local_row)));
       const auto up = to<float>(load<__nv_bfloat162, kValues / 2>(&c(column + kHalfN, local_row)));

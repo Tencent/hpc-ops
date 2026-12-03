@@ -1,10 +1,14 @@
 // Copyright (C) 2026 Tencent.
 
+#include <cub/block/block_scan.cuh>
+
 #include "src/fuse_moe/fuse_moe.h"
 #include "src/fuse_moe/fuse_moe_cp_async.h"
 #include "src/fuse_moe/fuse_moe_w4a8.h"
+#include "src/fuse_moe/sm90/w4a8_adaptive_routing.cuh"
 #include "src/fuse_moe/sm90/w4a8_prepare.cuh"
 #include "src/fuse_moe/sm90/w4a8_quant.cuh"
+#include "src/group_gemm/build_task_map.h"
 
 namespace hpc {
 namespace fuse_moe {
@@ -75,6 +79,49 @@ bool launch_w4a8_reduce(void *output, const float *topk_scale, const W4A8MoeWork
   return cudaGetLastError() == cudaSuccess;
 }
 
+constexpr int kGateTilePrefixThreads = 256;
+constexpr int kGateExpertsPerThread = 2;
+
+__global__ void build_w13_tile_prefix_kernel(const int *seqlens, int *tiles, int *cu_tiles,
+                                             int num_experts) {
+  // The separate W13 map is used by the M48 gate and M40 down plan.
+  constexpr int kTileM = 48;
+  cudaGridDependencySynchronize();
+  int counts[kGateExpertsPerThread];
+#pragma unroll
+  for (int i = 0; i < kGateExpertsPerThread; ++i) {
+    const int expert = threadIdx.x * kGateExpertsPerThread + i;
+    counts[i] = expert < num_experts ? (seqlens[expert] + kTileM - 1) / kTileM : 0;
+    if (expert < num_experts) tiles[expert] = counts[i];
+  }
+  using BlockScan = cub::BlockScan<int, kGateTilePrefixThreads>;
+  __shared__ typename BlockScan::TempStorage storage;
+  int total;
+  BlockScan(storage).ExclusiveSum(counts, counts, total);
+#pragma unroll
+  for (int i = 0; i < kGateExpertsPerThread; ++i) {
+    const int expert = threadIdx.x * kGateExpertsPerThread + i;
+    if (expert < num_experts) cu_tiles[expert] = counts[i];
+  }
+  if (threadIdx.x == 0) cu_tiles[num_experts] = total;
+  cudaTriggerProgrammaticLaunchCompletion();
+}
+
+bool launch_w13_task_map(const W4A8MoeWorkspace &workspace, int num_experts,
+                         const W4A8MoePlan &plan, cudaStream_t stream) {
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  const cudaLaunchConfig_t config{dim3(1), dim3(kGateTilePrefixThreads), 0, stream, &attr, 1};
+  if (cudaLaunchKernelEx(&config, build_w13_tile_prefix_kernel, workspace.seqlens, workspace.tiles,
+                         workspace.cu_tiles, num_experts) != cudaSuccess)
+    return false;
+  group_gemm_cp_async::launch_build_two_task_maps(
+      workspace.gate_up_task_map, nullptr, workspace.cu_tiles, workspace.tiles, num_experts,
+      plan.gate_up_num_tile_n, 0, plan.gate_up_task_map_len, 0, /*use_pdl=*/true, stream);
+  return cudaGetLastError() == cudaSuccess;
+}
+
 }  // namespace
 
 W4A8MoePlan make_w4a8_moe_plan(const W4A8MoeShape &shape) {
@@ -84,23 +131,33 @@ W4A8MoePlan make_w4a8_moe_plan(const W4A8MoeShape &shape) {
       total_num_seq, 2 * intermediate_size, hidden_size, /*gate_up=*/true, num_seq);
   const auto down = group_gemm_cp_async::group_gemm_w4a8_plan(total_num_seq, hidden_size,
                                                               intermediate_size, /*gate_up=*/false);
-  if (gate_up.tile_m <= 0 || gate_up.tile_m != down.tile_m || gate_up.tile_n <= 0 ||
-      down.tile_n <= 0 || (2 * intermediate_size) % gate_up.tile_n != 0 ||
-      hidden_size % down.tile_n != 0)
+  if (gate_up.tile_m <= 0 || down.tile_m <= 0 || gate_up.tile_n <= 0 || down.tile_n <= 0 ||
+      (2 * intermediate_size) % gate_up.tile_n != 0 || hidden_size % down.tile_n != 0)
     return {};
   const int gate_up_num_tile_n = 2 * intermediate_size / gate_up.tile_n;
   const int down_num_tile_n = hidden_size / down.tile_n;
 
-  // Both GEMMs share the routing tile prefix. Each active expert can add one partial M tile.
+  // Each active expert can contribute a partial M tile to either projection.
   const int active_experts = total_num_seq < num_experts ? total_num_seq : num_experts;
-  const int max_tile_m = (total_num_seq + active_experts * (gate_up.tile_m - 1)) / gate_up.tile_m;
+  const auto max_tiles = [&](int tile_m) {
+    return (total_num_seq + active_experts * (tile_m - 1)) / tile_m;
+  };
+  const bool adapt_narrow =
+      w4a8_kernels::can_adapt_narrow_gate(shape, total_num_seq, gate_up, down);
+  // Both large tilings share a map sized for the smaller height.
+  const bool adapt_large = w4a8_kernels::can_adapt_large_tiles(gate_up, down);
+  const int gate_tile_m = adapt_large ? w4a8_kernels::kAdaptiveWideTile : gate_up.tile_m;
+  const int down_tile_m = adapt_large ? w4a8_kernels::kAdaptiveWideTile : down.tile_m;
+  const int gate_map_len =
+      adapt_narrow ? max_tiles(w4a8_kernels::kAdaptiveNarrowGateTile) * (2 * gate_up_num_tile_n)
+                   : max_tiles(gate_tile_m) * gate_up_num_tile_n;
   return {total_num_seq,
           gate_up,
           down,
           gate_up_num_tile_n,
           down_num_tile_n,
-          max_tile_m * gate_up_num_tile_n,
-          max_tile_m * down_num_tile_n};
+          gate_map_len,
+          max_tiles(down_tile_m) * down_num_tile_n};
 }
 
 bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *gate_up_weight_ptr,
@@ -114,24 +171,39 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
   if (num_seq == 0) return true;
   const int total_num_seq = plan.total_num_seq;
 
-  if (w4a8_kernels::can_fuse_prepare(shape, plan)) {
+  const bool adapt_wide = w4a8_kernels::can_adapt_tile(shape, plan);
+  const bool adapt_narrow =
+      w4a8_kernels::can_adapt_narrow_gate(shape, total_num_seq, plan.gate_up, plan.down);
+  const bool adapt_tile = adapt_wide || adapt_narrow;
+  const int *selected_tile_count = adapt_tile ? workspace.cu_tiles + num_experts : nullptr;
+  if (!adapt_tile && w4a8_kernels::can_fuse_prepare(shape, plan)) {
     if (!w4a8_kernels::launch_prepare(input_ptr, topk_ids_ptr, workspace, shape, plan, stream))
       return false;
   } else {
     // Split routing accumulates into seqlens above the shared 128-token cutoff.
-    auto *seqlens_to_reset = num_seq > 128 ? workspace.seqlens : nullptr;
+    auto *seqlens_to_reset = num_seq > 128 || adapt_tile ? workspace.seqlens : nullptr;
     if (!w4a8_quantize_async<false>(input_ptr, workspace.gate_up_input,
                                     workspace.gate_up_input_scale, num_seq, hidden_size, stream,
                                     seqlens_to_reset, num_experts)) {
       return false;
     }
 
-    fuse_moe_cp_async::count_and_build_indices_async(
-        topk_ids_ptr, workspace.row_indices, workspace.topk_pos, workspace.seqlens,
-        workspace.cu_seqlens, workspace.tiles, workspace.cu_tiles, workspace.gate_up_task_map,
-        workspace.down_task_map, plan.gate_up_num_tile_n, plan.down_num_tile_n,
-        plan.gate_up_task_map_len, plan.down_task_map_len, num_seq, num_topk, num_experts,
-        /*rank_ep=*/0, plan.gate_up.tile_m, stream);
+    if (adapt_tile) {
+      if (!w4a8_kernels::launch_adaptive_routes(topk_ids_ptr, workspace, shape, plan, adapt_narrow,
+                                                stream))
+        return false;
+    } else {
+      const bool separate_maps = plan.gate_up.tile_m != plan.down.tile_m;
+      fuse_moe_cp_async::count_and_build_indices_async(
+          topk_ids_ptr, workspace.row_indices, workspace.topk_pos, workspace.seqlens,
+          workspace.cu_seqlens, workspace.tiles, workspace.cu_tiles,
+          separate_maps ? nullptr : workspace.gate_up_task_map, workspace.down_task_map,
+          separate_maps ? 0 : plan.gate_up_num_tile_n, plan.down_num_tile_n,
+          separate_maps ? 0 : plan.gate_up_task_map_len, plan.down_task_map_len, num_seq, num_topk,
+          num_experts, /*rank_ep=*/0, plan.down.tile_m, stream);
+      // Reuse the prefix scratch after routing has published the W2 map.
+      if (separate_maps && !launch_w13_task_map(workspace, num_experts, plan, stream)) return false;
+    }
   }
 
   void *gate_up_output =
@@ -143,7 +215,8 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
           gate_up_weight_ptr, gate_up_scale_ptr, gate_up_common_scale_ptr, workspace.row_indices,
           workspace.seqlens, workspace.cu_seqlens, workspace.gate_up_task_map,
           plan.gate_up_task_map_len, num_seq, total_num_seq, 2 * intermediate_size, hidden_size,
-          stream, gate_up_output_scale, swiglu_limit, plan.gate_up)) {
+          stream, gate_up_output_scale, swiglu_limit, plan.gate_up, selected_tile_count,
+          adapt_narrow)) {
     return false;
   }
 
@@ -158,7 +231,8 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
           workspace.down_output, workspace.down_input, workspace.down_input_scale, down_weight_ptr,
           down_scale_ptr, down_common_scale_ptr, workspace.seqlens, workspace.cu_seqlens,
           workspace.down_task_map, plan.down_task_map_len, total_num_seq, total_num_seq,
-          hidden_size, intermediate_size, stream, plan.down)) {
+          hidden_size, intermediate_size, stream, plan.down,
+          adapt_wide ? selected_tile_count : nullptr)) {
     return false;
   }
 
