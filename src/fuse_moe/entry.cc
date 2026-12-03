@@ -1,6 +1,8 @@
 // Copyright (C) 2026 Tencent.
 
+#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime_api.h>
 #include <torch/all.h>
 #include <torch/library.h>
@@ -12,10 +14,177 @@
 #include "src/fuse_moe/fuse_moe.h"
 #include "src/fuse_moe/fuse_moe_cp_async.h"
 #include "src/fuse_moe/fuse_moe_mxfp8.h"
+#include "src/fuse_moe/fuse_moe_w4a8.h"
 #include "src/utils/utils.h"
 
 namespace hpc {
 namespace fuse_moe {
+
+static torch::Tensor allocate_w4a8_workspace(const W4A8MoeShape &shape, const W4A8MoePlan &plan,
+                                             const torch::Tensor &x, W4A8MoeWorkspace &workspace) {
+  constexpr int64_t kAlignment = 256;
+  constexpr int64_t kTaskMapEntryBytes = 4 * sizeof(int);
+  const int64_t num_seq = shape.num_seq;
+  const int64_t rows = plan.total_num_seq;
+  const int64_t hidden = shape.hidden_size;
+  const int64_t intermediate = shape.intermediate_size;
+  const int64_t experts = shape.num_experts;
+  int64_t bytes = 0;
+  const auto reserve = [&](int64_t size) {
+    const int64_t offset = bytes;
+    bytes += (size + kAlignment - 1) / kAlignment * kAlignment;
+    return offset;
+  };
+
+  const auto gate_up_input = reserve(num_seq * hidden);
+  const auto gate_up_input_scale = reserve(num_seq * (hidden / 128) * sizeof(float));
+  const auto down_input = reserve(rows * intermediate);
+  const auto down_input_scale = reserve(rows * (intermediate / 128) * sizeof(float));
+  const auto element_bytes = x.element_size();
+  const auto gate_up_output =
+      reserve(plan.gate_up.fuse_gate_up_quant ? 0 : rows * (2 * intermediate) * element_bytes);
+  const auto down_output = reserve(rows * hidden * element_bytes);
+  const auto row_indices = reserve(rows * sizeof(int));
+  const auto topk_pos = reserve(rows * sizeof(int));
+  const auto seqlens = reserve(experts * sizeof(int));
+  const auto cu_seqlens = reserve((experts + 1) * sizeof(int));
+  const auto tiles = reserve(experts * sizeof(int));
+  const auto cu_tiles = reserve((experts + 1) * sizeof(int));
+  const auto gate_up_task_map = reserve(plan.gate_up_task_map_len * kTaskMapEntryBytes);
+  const auto down_task_map = reserve(plan.down_task_map_len * kTaskMapEntryBytes);
+
+  auto storage = torch::empty({bytes}, x.options().dtype(torch::kUInt8));
+  auto *base = static_cast<uint8_t *>(storage.mutable_data_ptr());
+  workspace.gate_up_input = base + gate_up_input;
+  workspace.gate_up_input_scale = reinterpret_cast<float *>(base + gate_up_input_scale);
+  workspace.down_input = base + down_input;
+  workspace.down_input_scale = reinterpret_cast<float *>(base + down_input_scale);
+  workspace.gate_up_output = plan.gate_up.fuse_gate_up_quant ? nullptr : base + gate_up_output;
+  workspace.down_output = base + down_output;
+  workspace.row_indices = reinterpret_cast<int *>(base + row_indices);
+  workspace.topk_pos = reinterpret_cast<int *>(base + topk_pos);
+  workspace.seqlens = reinterpret_cast<int *>(base + seqlens);
+  workspace.cu_seqlens = reinterpret_cast<int *>(base + cu_seqlens);
+  workspace.tiles = reinterpret_cast<int *>(base + tiles);
+  workspace.cu_tiles = reinterpret_cast<int *>(base + cu_tiles);
+  workspace.gate_up_task_map = base + gate_up_task_map;
+  workspace.down_task_map = base + down_task_map;
+  return storage;
+}
+
+static torch::Tensor run_fuse_moe_w4a8(const torch::Tensor &x, const torch::Tensor &w13,
+                                       const torch::Tensor &s13, const torch::Tensor &ss13,
+                                       const torch::Tensor &w2, const torch::Tensor &s2,
+                                       const torch::Tensor &ss2, const torch::Tensor &topk_ids,
+                                       const torch::Tensor &topk_weights,
+                                       std::optional<torch::Tensor> output,
+                                       std::optional<double> swiglu_limit) {
+  const torch::Tensor *inputs[] = {&x, &w13, &s13, &ss13, &w2, &s2, &ss2, &topk_ids, &topk_weights};
+  for (const auto *tensor : inputs) {
+    TORCH_CHECK(tensor->is_cuda() && tensor->is_contiguous(),
+                "all inputs must be cuda + contiguous");
+    TORCH_CHECK(tensor->device() == x.device(), "all inputs must be on the same device");
+  }
+  TORCH_CHECK(x.dtype() == torch::kBFloat16 && x.dim() == 2, "x must be BF16 [M,H]");
+  TORCH_CHECK(w13.dtype() == torch::kInt32 && w2.dtype() == torch::kInt32 && w13.dim() == 3 &&
+                  w2.dim() == 3,
+              "packed weights must be rank-3 int32 tensors");
+  TORCH_CHECK(s13.dtype() == torch::kUInt8 && s2.dtype() == torch::kUInt8,
+              "relative weight scales must be uint8");
+  TORCH_CHECK(ss13.dtype() == torch::kFloat32 && ss2.dtype() == torch::kFloat32 &&
+                  topk_weights.dtype() == torch::kFloat32,
+              "common weight and Top-K scales must be FP32");
+  const int64_t experts = w13.size(0);
+  const int64_t hidden = x.size(1);
+  // Packed W13 stores 8 int32 values per column and concatenates gate and up.
+  const int64_t intermediate = w13.size(2) / 16;
+  constexpr int kMaxIndex = std::numeric_limits<int>::max();
+  TORCH_CHECK(experts >= 1 && experts <= 512, "number of experts must be in [1,512]");
+  TORCH_CHECK(hidden > 0 && intermediate > 0 && hidden % 256 == 0 && intermediate % 256 == 0,
+              "H and I must be positive multiples of 256");
+  TORCH_CHECK(hidden <= kMaxIndex / 8 && intermediate <= kMaxIndex / 16,
+              "packed weight row strides must fit int32");
+  TORCH_CHECK(w13.sizes() == at::IntArrayRef({experts, hidden / 64, 16 * intermediate}) &&
+                  w2.sizes() == at::IntArrayRef({experts, intermediate / 64, 8 * hidden}),
+              "packed W13 and W2 shapes must match E, H and I");
+  TORCH_CHECK(s13.sizes() == at::IntArrayRef({experts, hidden / 32, 2 * intermediate}) &&
+                  s2.sizes() == at::IntArrayRef({experts, intermediate / 32, hidden}),
+              "weight scales must match the corresponding packed weights");
+  TORCH_CHECK(ss13.sizes() == at::IntArrayRef({experts, 2 * intermediate}) &&
+                  ss2.sizes() == at::IntArrayRef({experts, hidden}),
+              "common weight scales must have shape [E,2I] for W13 and [E,H] for W2");
+  TORCH_CHECK(topk_ids.dtype() == torch::kInt32 && topk_ids.dim() == 2 &&
+                  topk_ids.size(0) == x.size(0) && topk_ids.size(1) >= 1 &&
+                  topk_ids.size(1) <= 16 && topk_ids.size(1) <= experts &&
+                  topk_weights.sizes() == topk_ids.sizes(),
+              "Top-K tensors must have shape [M,K], 1<=K<=min(16,E), with int32 IDs");
+  const int top_k = static_cast<int>(topk_ids.size(1));
+  const int64_t max_width = hidden > 2 * intermediate ? hidden : 2 * intermediate;
+  TORCH_CHECK(x.size(0) <= kMaxIndex / max_width / top_k,
+              "expanded output element offsets must fit int32");
+  float limit = 0.0f;
+  if (swiglu_limit) {
+    TORCH_CHECK(*swiglu_limit >= std::numeric_limits<float>::denorm_min() &&
+                    *swiglu_limit <= std::numeric_limits<float>::max(),
+                "swiglu_limit must be positive, finite, and representable in FP32");
+    limit = static_cast<float>(*swiglu_limit);
+  }
+  for (const auto *tensor : {&x, &w13, &s13, &w2, &s2}) {
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(tensor->const_data_ptr()) % 16 == 0,
+                "vectorized input and weight storage must be 16-byte aligned");
+  }
+  const c10::cuda::CUDAGuard device_guard(x.device());
+  torch::Tensor y;
+  if (output.has_value()) {
+    y = output.value();
+    TORCH_CHECK(y.device() == x.device() && y.dtype() == torch::kBFloat16 && y.is_contiguous() &&
+                    y.sizes() == x.sizes(),
+                "output must be contiguous BF16 [M,H] on the input device");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(y.const_data_ptr()) % 16 == 0,
+                "output must be 16-byte aligned");
+    for (const auto *tensor : inputs) at::assert_no_overlap(y, *tensor);
+  } else {
+    y = torch::empty_like(x);
+  }
+  const W4A8MoeShape shape{static_cast<int>(x.size(0)), top_k, static_cast<int>(experts),
+                           static_cast<int>(hidden), static_cast<int>(intermediate)};
+  W4A8MoePlan plan{};
+  HPC_ARCH_DISPATCH("fuse_moe_w4a8", 90, plan = make_w4a8_moe_plan(shape));
+  if (shape.num_seq == 0) return y;
+  TORCH_CHECK(plan.gate_up.tile_m > 0, "invalid W4A8 GEMM plan");
+  W4A8MoeWorkspace workspace{};
+  const auto workspace_storage = allocate_w4a8_workspace(shape, plan, x, workspace);
+  auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+  bool launched = false;
+  HPC_ARCH_DISPATCH(
+      "fuse_moe_w4a8", 90,
+      launched = fuse_moe_w4a8_async(
+          y.mutable_data_ptr(), x.const_data_ptr(), w13.const_data_ptr(),
+          s13.const_data_ptr<uint8_t>(), ss13.const_data_ptr<float>(), w2.const_data_ptr(),
+          s2.const_data_ptr<uint8_t>(), ss2.const_data_ptr<float>(), topk_ids.const_data_ptr<int>(),
+          topk_weights.const_data_ptr<float>(), workspace, shape, plan, limit, stream));
+  TORCH_CHECK(launched, "fuse_moe_w4a8 launch failed");
+  return y;
+}
+
+torch::Tensor fuse_moe_w4a8_entry(const torch::Tensor &x, const torch::Tensor &w13,
+                                  const torch::Tensor &s13, const torch::Tensor &ss13,
+                                  const torch::Tensor &w2, const torch::Tensor &s2,
+                                  const torch::Tensor &ss2, const torch::Tensor &topk_ids,
+                                  const torch::Tensor &topk_weights,
+                                  std::optional<double> swiglu_limit) {
+  return run_fuse_moe_w4a8(x, w13, s13, ss13, w2, s2, ss2, topk_ids, topk_weights, std::nullopt,
+                           swiglu_limit);
+}
+
+void fuse_moe_w4a8_out_entry(const torch::Tensor &x, const torch::Tensor &w13,
+                             const torch::Tensor &s13, const torch::Tensor &ss13,
+                             const torch::Tensor &w2, const torch::Tensor &s2,
+                             const torch::Tensor &ss2, const torch::Tensor &topk_ids,
+                             const torch::Tensor &topk_weights, const torch::Tensor &output,
+                             std::optional<double> swiglu_limit) {
+  run_fuse_moe_w4a8(x, w13, s13, ss13, w2, s2, ss2, topk_ids, topk_weights, output, swiglu_limit);
+}
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
            torch::Tensor, torch::Tensor, torch::Tensor>
@@ -878,4 +1047,15 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
       "Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, "
       "int num_expert_total, float limit, Tensor? output) -> (Tensor)");
   m.impl("fuse_moe_mxfp8", torch::kCUDA, &hpc::fuse_moe::fuse_moe_mxfp8_entry);
+
+  m.def(
+      "fuse_moe_w4a8(Tensor x, Tensor w13, Tensor s13, Tensor ss13, Tensor w2, Tensor s2, "
+      "Tensor ss2, Tensor topk_ids, Tensor topk_weights, float? swiglu_limit=None) -> Tensor");
+  m.impl("fuse_moe_w4a8", torch::kCUDA, &hpc::fuse_moe::fuse_moe_w4a8_entry);
+
+  m.def(
+      "fuse_moe_w4a8.out(Tensor x, Tensor w13, Tensor s13, Tensor ss13, Tensor w2, Tensor s2, "
+      "Tensor ss2, Tensor topk_ids, Tensor topk_weights, Tensor(a!) output, "
+      "float? swiglu_limit=None) -> ()");
+  m.impl("fuse_moe_w4a8.out", torch::kCUDA, &hpc::fuse_moe::fuse_moe_w4a8_out_entry);
 }
