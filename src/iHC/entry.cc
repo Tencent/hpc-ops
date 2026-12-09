@@ -87,6 +87,10 @@ std::tuple<torch::Tensor, torch::Tensor> fuse_ihc_pre_entry(
   const bool fuse_rms_norm = rms_weight_ptr != nullptr;
   const size_t scratch_floats =
       splitk::ihc_pre_splitk_scratch_floats(num_batch, hc_mult, hidden_dim, fuse_rms_norm, mode);
+  TORCH_CHECK(mode != splitk::DispatchMode::kSplitK || scratch_floats != 0,
+              "fuse_ihc_pre: splitk_mode=1 (force Split-K) is not supported for shape "
+              "(num_batch=",
+              num_batch, ", hidden_dim=", hidden_dim, ", fuse_rms_norm=", fuse_rms_norm, ")");
   cudaError_t status;
   if (scratch_floats != 0) {
     torch::Tensor scratch =
@@ -301,6 +305,10 @@ torch::Tensor fuse_ihc_head_entry(const torch::Tensor &x, const torch::Tensor &w
   const bool fuse_rms_norm = rms_weight_ptr != nullptr;
   const size_t scratch_floats =
       splitk::ihc_head_splitk_scratch_floats(num_batch, hc_mult, hidden_dim, fuse_rms_norm, mode);
+  TORCH_CHECK(mode != splitk::DispatchMode::kSplitK || scratch_floats != 0,
+              "fuse_ihc_head: splitk_mode=1 (force Split-K) is not supported for shape "
+              "(num_batch=",
+              num_batch, ", hidden_dim=", hidden_dim, ", fuse_rms_norm=", fuse_rms_norm, ")");
   cudaError_t status;
   if (scratch_floats != 0) {
     torch::Tensor scratch =

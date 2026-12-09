@@ -26,8 +26,8 @@ struct PartialSlot {
 template <int kHCMult, int kHiddenDim, int kElementsPerThread, int kThreadsPerBlock, int kBlockK,
           bool kUsePDL = false, bool kHasPost = true>
 __global__ void __launch_bounds__(kThreadsPerBlock)
-    ihc_pre_stage1_splitk_kernel(float* partial_ptr, const __nv_bfloat16* x_ptr, const float* w_ptr,
-                                 int num_batch) {
+    ihc_pre_or_head_stage1_splitk_kernel(float* partial_ptr, const __nv_bfloat16* x_ptr,
+                                         const float* w_ptr, int num_batch) {
   constexpr int kProjRows = PartialSlot<kHCMult, kHasPost>::kProjRows;
   constexpr int kHCDim = kHCMult * kHiddenDim;
   constexpr int kWarpSize = 32;
@@ -131,12 +131,13 @@ template <int kHCMult, int kHiddenDim, int kElementsPerThread, int kThreadsPerBl
           bool kUsePDL = false, bool kFuseRmsNorm = false, bool kCastBfloatForNorm = false,
           bool kHasPost = true>
 __global__ void __launch_bounds__(kThreadsPerBlock)
-    ihc_pre_stage2_splitk_kernel(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
-                                 const __nv_bfloat16* x_ptr, const float* partial_ptr,
-                                 const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch,
-                                 float norm_eps, float hc_eps, float magnitude,
-                                 const __nv_bfloat16* rms_weight_ptr = nullptr,
-                                 float rms_eps = 0.f) {
+    ihc_pre_or_head_stage2_splitk_kernel(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
+                                         const __nv_bfloat16* x_ptr, const float* partial_ptr,
+                                         const float* hc_scale_ptr, const float* hc_base_ptr,
+                                         int num_batch, float norm_eps, float hc_eps,
+                                         float magnitude,
+                                         const __nv_bfloat16* rms_weight_ptr = nullptr,
+                                         float rms_eps = 0.f) {
   constexpr int kProjRows = PartialSlot<kHCMult, kHasPost>::kProjRows;
   constexpr int kHCDim = kHCMult * kHiddenDim;
   constexpr int kStride = PartialSlot<kHCMult, kHasPost>::kStride;
@@ -268,7 +269,7 @@ static constexpr int kStage1Threads = 128;
 static constexpr int kStage2Threads = 256;
 static constexpr int kElementsPerThread = 8;
 
-static int splitk_token_threshold(int hidden_dim, bool fuse_rms_norm) {
+static int pre_splitk_token_threshold(int hidden_dim, bool fuse_rms_norm) {
   constexpr float kSmPerBlockRow = 1.2f;
   constexpr float kFoldScale = 1.2f;
   constexpr int kHiddenRef = 6144;
@@ -278,14 +279,15 @@ static int splitk_token_threshold(int hidden_dim, bool fuse_rms_norm) {
     return 0;
   }
   if (hidden_dim == 3072) {
-    return sm_count * 2 / 3;
+    const float fold_scale = fuse_rms_norm ? kFoldScale : 1.0f;
+    return static_cast<int>(sm_count * (2.f / 3.f) * fold_scale);
   }
   const float hidden_scale = sqrtf(static_cast<float>(hidden_dim) / kHiddenRef);
   const float fold_scale = fuse_rms_norm ? kFoldScale : 1.0f;
   return static_cast<int>(sm_count * kSmPerBlockRow * hidden_scale * fold_scale);
 }
 
-static constexpr int splitk_block_k(int num_batch) {
+static constexpr int pre_splitk_block_k(int num_batch) {
 #if HPC_TARGET_ARCH == 90
   if (num_batch < 2) {
     return 1024;
@@ -359,8 +361,8 @@ static cudaError_t launch_splitk(__nv_bfloat16* output_y_ptr, float* output_H_po
   auto launch = [&](auto pdl_tag) {
     constexpr bool kUsePDL = decltype(pdl_tag)::value;
 
-    auto stage1 = ihc_pre_stage1_splitk_kernel<kHCMult, kHiddenDim, kElementsPerThread,
-                                               kStage1Threads, kBlockK, kUsePDL, kHasPost>;
+    auto stage1 = ihc_pre_or_head_stage1_splitk_kernel<kHCMult, kHiddenDim, kElementsPerThread,
+                                                       kStage1Threads, kBlockK, kUsePDL, kHasPost>;
     cudaLaunchConfig_t cfg1{};
     cfg1.gridDim = dim3(num_batch, kNumSplits);
     cfg1.blockDim = dim3(kStage1Threads);
@@ -388,9 +390,9 @@ static cudaError_t launch_splitk(__nv_bfloat16* output_y_ptr, float* output_H_po
     constexpr int kHiddenBlocks = kHiddenDim / kBlockD;
     static_assert(kStage2ThreadsHere <= 1024, "stage2 block exceeds the CUDA limit");
 
-    auto stage2 = ihc_pre_stage2_splitk_kernel<kHCMult, kHiddenDim, kElementsPerThread,
-                                               kStage2ThreadsHere, kNumSplits, kUsePDL,
-                                               kFuseRmsNorm, kCastBfloatForNorm, kHasPost>;
+    auto stage2 = ihc_pre_or_head_stage2_splitk_kernel<kHCMult, kHiddenDim, kElementsPerThread,
+                                                       kStage2ThreadsHere, kNumSplits, kUsePDL,
+                                                       kFuseRmsNorm, kCastBfloatForNorm, kHasPost>;
     cudaLaunchConfig_t cfg2{};
     cfg2.gridDim = dim3(num_batch, kHiddenBlocks);
     cfg2.blockDim = dim3(kStage2ThreadsHere);
@@ -426,7 +428,7 @@ static cudaError_t launch_splitk_by_block_k(__nv_bfloat16* output_y_ptr, float* 
                                    stream, use_pdl, rms_weight_ptr, rms_eps);
   };
 
-  switch (kHasPost ? splitk_block_k(num_batch) : head_splitk_block_k(num_batch, kHiddenDim)) {
+  switch (kHasPost ? pre_splitk_block_k(num_batch) : head_splitk_block_k(num_batch, kHiddenDim)) {
     case 1024:
       return launch(std::integral_constant<int, 1024>{});
     case 2048:
@@ -452,10 +454,10 @@ size_t ihc_pre_splitk_scratch_floats(int num_batch, int hc_mult, int hidden_dim,
   if (mode == DispatchMode::kRow ||
       !splitk_shape_supported(num_batch, hc_mult, hidden_dim, fuse_rms_norm) ||
       (mode == DispatchMode::kAuto &&
-       num_batch >= splitk_token_threshold(hidden_dim, fuse_rms_norm))) {
+       num_batch >= pre_splitk_token_threshold(hidden_dim, fuse_rms_norm))) {
     return 0;
   }
-  const int num_splits = (hc_mult * hidden_dim) / splitk_block_k(num_batch);
+  const int num_splits = (hc_mult * hidden_dim) / pre_splitk_block_k(num_batch);
   return static_cast<size_t>(num_batch) * num_splits * (1 + 2 * hc_mult);
 }
 

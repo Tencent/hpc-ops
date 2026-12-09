@@ -16,23 +16,24 @@ torch.backends.cuda.matmul.allow_tf32 = True
 HC_MULT = 4
 MAGNITUDE = 2.0
 HC_EPS = 1e-6
-RMS_EPS = 1e-5
+NORM_EPS = 1e-5  # norm_eps: iHC gate computation
+RMS_EPS = 1e-6  # rms_eps:  folded output RMSNorm (deliberately different to catch swaps)
 
 
-def torch_ihc_mixes(channels, weight):
+def torch_ihc_mixes(channels, weight, norm_eps=NORM_EPS):
     flat = channels.flatten(1).float()
-    inv_rms = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + RMS_EPS)
+    inv_rms = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + norm_eps)
     return F.linear(flat, weight) * inv_rms
 
 
-def torch_rms_norm(mixed, rms_weight):
+def torch_rms_norm(mixed, rms_weight, rms_eps=RMS_EPS):
     mixed_fp32 = mixed.float()
-    inv_rms = torch.rsqrt(mixed_fp32.square().mean(dim=-1, keepdim=True) + RMS_EPS)
+    inv_rms = torch.rsqrt(mixed_fp32.square().mean(dim=-1, keepdim=True) + rms_eps)
     return (mixed_fp32 * inv_rms * rms_weight.float()).to(dtype=torch.bfloat16)
 
 
 def torch_ihc_pre(channels, weight, hc_scale, hc_base, rms_weight=None):
-    pre_mix, post_mix = torch_ihc_mixes(channels, weight).split(HC_MULT, dim=-1)
+    pre_mix, post_mix = torch_ihc_mixes(channels, weight, NORM_EPS).split(HC_MULT, dim=-1)
     pre_base, post_base = hc_base.split(HC_MULT)
     pre = torch.sigmoid(hc_scale[0] * pre_mix + pre_base) + HC_EPS
     post = MAGNITUDE * torch.sigmoid(hc_scale[1] * post_mix + post_base) + HC_EPS
@@ -66,7 +67,7 @@ def assert_ihc_close(expected, actual, *, atol, rtol):
 def test_fuse_ihc_pre(num_batch, hidden_dim):
     args = make_pre_inputs(num_batch, hidden_dim)
     ref_y, ref_post = torch_ihc_pre(*args)
-    got_y, got_post = hpc.fuse_ihc_pre(*args, RMS_EPS, HC_EPS, MAGNITUDE)
+    got_y, got_post = hpc.fuse_ihc_pre(*args, NORM_EPS, HC_EPS, MAGNITUDE)
 
     assert_ihc_close(ref_y, got_y, atol=2e-2, rtol=1e-2)
     assert_ihc_close(ref_post, got_post, atol=2e-5, rtol=1e-4)
@@ -96,7 +97,7 @@ def test_fuse_ihc_post(num_batch, hidden_dim):
 def test_fuse_ihc_head(num_batch, hidden_dim):
     args = make_head_inputs(num_batch, hidden_dim)
     ref_y = torch_ihc_head(*args)
-    real_y = hpc.fuse_ihc_head(*args, RMS_EPS, HC_EPS)
+    real_y = hpc.fuse_ihc_head(*args, NORM_EPS, HC_EPS)
 
     assert_ihc_close(ref_y, real_y, atol=2e-2, rtol=1e-2)
 
@@ -173,7 +174,7 @@ def test_fuse_ihc_post_pre(num_batch, hidden_dim, fuse_norm, weight_offset, post
         w,
         hc_scale,
         hc_base,
-        RMS_EPS,
+        NORM_EPS,
         HC_EPS,
         MAGNITUDE,
         rms_weight=rms_weight,
@@ -250,7 +251,7 @@ def test_fuse_ihc_pre_gate_structure(hidden_dim):
     hc_scale = torch.zeros((2,), dtype=torch.float32, device=dev)
     hc_base = torch.zeros((2 * HC_MULT,), dtype=torch.float32, device=dev)
 
-    y, H_post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE)
+    y, H_post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, NORM_EPS, HC_EPS, MAGNITUDE)
 
     assert torch.allclose(
         H_post, torch.full_like(H_post, MAGNITUDE * 0.5 + HC_EPS), atol=1e-6
@@ -266,7 +267,7 @@ def test_fuse_ihc_pre_rsqrt_divisor(hidden_dim):
     """The rsqrt divides by hc_mult*hidden_dim, not hidden_dim (a 2x error otherwise)."""
     x, w, hc_scale, hc_base = make_pre_inputs(64, hidden_dim)
     ref_y, ref_post = torch_ihc_pre(x, w, hc_scale, hc_base)
-    got_y, got_post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE)
+    got_y, got_post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, NORM_EPS, HC_EPS, MAGNITUDE)
     torch.testing.assert_close(got_post, ref_post, atol=2e-5, rtol=1e-4)
     torch.testing.assert_close(got_y.float(), ref_y.float(), atol=2e-2, rtol=1e-2)
 
@@ -289,10 +290,10 @@ def test_fuse_ihc_post_identity(hidden_dim):
 @pytest.mark.parametrize("hidden_dim", [6144, 4096, 3072])
 def test_fuse_ihc_pre_deterministic(num_batch, hidden_dim):
     x, w, hc_scale, hc_base = make_pre_inputs(num_batch, hidden_dim)
-    first_y, first_post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE)
+    first_y, first_post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, NORM_EPS, HC_EPS, MAGNITUDE)
     first_y, first_post = first_y.clone(), first_post.clone()
     for _ in range(5):
-        y, post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE)
+        y, post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, NORM_EPS, HC_EPS, MAGNITUDE)
         assert torch.equal(y, first_y), "pre y is not deterministic"
         assert torch.equal(post, first_post), "pre H_post is not deterministic"
 
@@ -319,7 +320,7 @@ def test_fuse_ihc_pre_with_rms_weight(num_batch, hidden_dim):
     rms_weight = torch.rand((hidden_dim,), dtype=torch.float32, device="cuda").bfloat16()
     ref_y, ref_post = torch_ihc_pre(*args, rms_weight=rms_weight)
     got_y, got_post = hpc.fuse_ihc_pre(
-        *args, RMS_EPS, HC_EPS, MAGNITUDE, rms_weight=rms_weight, rms_eps=RMS_EPS
+        *args, NORM_EPS, HC_EPS, MAGNITUDE, rms_weight=rms_weight, rms_eps=RMS_EPS
     )
 
     assert_ihc_close(ref_y, got_y, atol=2e-2, rtol=1e-2)
@@ -333,7 +334,7 @@ def test_fuse_ihc_head_with_rms_weight(num_batch, hidden_dim):
     rms_weight = torch.rand((hidden_dim,), dtype=torch.float32, device="cuda").bfloat16()
     ref_y = torch_ihc_head(*args, rms_weight=rms_weight)
     got_y = torch.ops.hpc.fuse_ihc_head(
-        *args, RMS_EPS, HC_EPS, rms_weight=rms_weight, rms_eps=RMS_EPS
+        *args, NORM_EPS, HC_EPS, rms_weight=rms_weight, rms_eps=RMS_EPS
     )
 
     assert_ihc_close(ref_y, got_y, atol=2e-2, rtol=1e-2)
@@ -374,7 +375,7 @@ def test_fuse_ihc_cast_bfloat_for_norm(op, num_batch, hidden_dim):
     hc_scale = torch.ones(num_scales, device="cuda", dtype=torch.float32)
     hc_base = torch.zeros(num_gates, device="cuda", dtype=torch.float32)
     rms_weight = torch.ones(hidden_dim, device="cuda", dtype=torch.bfloat16)
-    hc_args = (weight, hc_scale, hc_base, RMS_EPS, 0.0)
+    hc_args = (weight, hc_scale, hc_base, NORM_EPS, 0.0)
 
     mixed = channels[:1].float().sum(dim=1) * 0.5
     ref_fp32 = torch_rms_norm(mixed, rms_weight)
@@ -406,7 +407,7 @@ def test_fuse_ihc_cast_bfloat_for_norm(op, num_batch, hidden_dim):
 def test_fuse_ihc_pre_splitk_force_matches_row(num_batch, hidden_dim):
     x, w, hc_scale, hc_base = make_pre_inputs(num_batch, hidden_dim)
 
-    args = (x, w, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE)
+    args = (x, w, hc_scale, hc_base, NORM_EPS, HC_EPS, MAGNITUDE)
     row_y, row_post = torch.ops.hpc.fuse_ihc_pre(*args, splitk_mode=2)
     sk_y, sk_post = torch.ops.hpc.fuse_ihc_pre(*args, splitk_mode=1)
 
@@ -429,7 +430,7 @@ def test_fuse_ihc_pre_splitk_force_with_rms_weight(num_batch, hidden_dim):
         dtype=torch.bfloat16
     )
 
-    args = (x, w, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE, rms_weight, RMS_EPS, True)
+    args = (x, w, hc_scale, hc_base, NORM_EPS, HC_EPS, MAGNITUDE, rms_weight, RMS_EPS, True)
     row_y, row_post = torch.ops.hpc.fuse_ihc_pre(*args, splitk_mode=2)
     sk_y, sk_post = torch.ops.hpc.fuse_ihc_pre(*args, splitk_mode=1)
 
@@ -442,7 +443,7 @@ def test_fuse_ihc_pre_splitk_force_with_rms_weight(num_batch, hidden_dim):
 def test_fuse_ihc_head_splitk_force_matches_row(num_batch, hidden_dim):
     x, w, hc_scale, hc_base = make_head_inputs(num_batch, hidden_dim)
 
-    args = (x, w, hc_scale, hc_base, RMS_EPS, HC_EPS)
+    args = (x, w, hc_scale, hc_base, NORM_EPS, HC_EPS)
     row = torch.ops.hpc.fuse_ihc_head(*args, splitk_mode=2)
     sk = torch.ops.hpc.fuse_ihc_head(*args, splitk_mode=1)
 
@@ -462,7 +463,7 @@ def test_fuse_ihc_head_splitk_force_with_rms_weight(num_batch, hidden_dim):
         dtype=torch.bfloat16
     )
 
-    args = (x, w, hc_scale, hc_base, RMS_EPS, HC_EPS, rms_weight, RMS_EPS)
+    args = (x, w, hc_scale, hc_base, NORM_EPS, HC_EPS, rms_weight, RMS_EPS)
     row = torch.ops.hpc.fuse_ihc_head(*args, splitk_mode=2)
     sk = torch.ops.hpc.fuse_ihc_head(*args, splitk_mode=1)
 
@@ -473,10 +474,10 @@ def test_fuse_ihc_head_splitk_force_with_rms_weight(num_batch, hidden_dim):
 def test_fuse_ihc_splitk_invalid_mode(op):
     if op == "pre":
         fn = torch.ops.hpc.fuse_ihc_pre
-        args = (*make_pre_inputs(1, 4096), RMS_EPS, HC_EPS, MAGNITUDE)
+        args = (*make_pre_inputs(1, 4096), NORM_EPS, HC_EPS, MAGNITUDE)
     else:
         fn = torch.ops.hpc.fuse_ihc_head
-        args = (*make_head_inputs(1, 4096), RMS_EPS, HC_EPS)
+        args = (*make_head_inputs(1, 4096), NORM_EPS, HC_EPS)
     with pytest.raises(RuntimeError, match="splitk_mode must be"):
         fn(*args, splitk_mode=3)
 
@@ -491,18 +492,18 @@ def test_fuse_ihc_empty_batch(hidden_dim, fuse_norm):
     norm_kwargs = dict(rms_weight=rms_weight, rms_eps=RMS_EPS)
 
     pre = hpc.fuse_ihc_pre(
-        residual, weights, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE, **norm_kwargs
+        residual, weights, hc_scale, hc_base, NORM_EPS, HC_EPS, MAGNITUDE, **norm_kwargs
     )
     torch.testing.assert_close(pre, (xa, h_post))
     torch.testing.assert_close(hpc.fuse_ihc_post(xa, residual, h_post), residual)
 
     post_pre = hpc.fuse_ihc_post_pre(
-        xa, residual, h_post, weights, hc_scale, hc_base, RMS_EPS, HC_EPS, MAGNITUDE, **norm_kwargs
+        xa, residual, h_post, weights, hc_scale, hc_base, NORM_EPS, HC_EPS, MAGNITUDE, **norm_kwargs
     )
     torch.testing.assert_close(post_pre, (residual, xa, h_post))
 
     head = torch.ops.hpc.fuse_ihc_head(
-        *make_head_inputs(0, hidden_dim), RMS_EPS, HC_EPS, **norm_kwargs
+        *make_head_inputs(0, hidden_dim), NORM_EPS, HC_EPS, **norm_kwargs
     )
     torch.testing.assert_close(head, xa)
     torch.cuda.synchronize()

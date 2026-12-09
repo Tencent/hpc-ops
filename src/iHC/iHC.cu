@@ -3,10 +3,7 @@
 
 #include <cooperative_groups.h>
 #include <cuda.h>
-#include <stdio.h>
 
-#include <algorithm>
-#include <cstdlib>
 #include <type_traits>
 
 #include "cute/arch/simd_sm100.hpp"
@@ -181,15 +178,15 @@ __device__ __forceinline__ void ihc_mix_epilogue(__nv_bfloat16* z_ptr, const __n
 
 namespace kernels {
 
-constexpr int ihc_post_pre_num_blocks(int hidden_dim) { return hidden_dim == 3072 ? 6 : 8; }
+constexpr int ihc_post_pre_cluster_size(int hidden_dim) { return hidden_dim == 3072 ? 6 : 8; }
 
 template <int kHiddenDim, int kBlocksPerCluster, bool kFuseRmsNorm, bool kCastBfloatForNorm,
           bool kUsePDL = false>
 __device__ __forceinline__ void ihc_post_pre_cluster_device(
     __nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr, float* H_post_out_ptr, const __nv_bfloat16* xa_ptr,
     const __nv_bfloat16* residual_ptr, const float* H_post_in_ptr, const float* w_ptr,
-    const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch, float norm_eps,
-    float hc_eps, float magnitude, const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
+    const float* hc_scale_ptr, const float* hc_base_ptr, float norm_eps, float hc_eps,
+    float magnitude, const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
   constexpr int kElementsPerThread = 8,
                 kThreadsPerBlock = kHiddenDim / (kBlocksPerCluster * kElementsPerThread),
                 kHiddenPerBlock = kHiddenDim / kBlocksPerCluster,
@@ -339,8 +336,8 @@ template <int kHiddenDim, int kThreadsPerBlock, bool kFuseRmsNorm, bool kCastBfl
 __device__ __forceinline__ void ihc_post_pre_single_row_device(
     __nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr, float* H_post_out_ptr, const __nv_bfloat16* xa_ptr,
     const __nv_bfloat16* residual_ptr, const float* H_post_in_ptr, const float* w_ptr,
-    const float* hc_scale_ptr, const float* hc_base_ptr, int num_batch, float norm_eps,
-    float hc_eps, float magnitude, const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
+    const float* hc_scale_ptr, const float* hc_base_ptr, float norm_eps, float hc_eps,
+    float magnitude, const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
   constexpr int kElementsPerThread = 8,
                 kChunksPerRow = kHiddenDim / (kThreadsPerBlock * kElementsPerThread),
                 kWarpsPerBlock = kThreadsPerBlock / 32;
@@ -901,7 +898,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
         }
         store(y_row_ptr + col, to<__nv_bfloat16>(reg_y[ch]));
       }
-      __syncthreads();
     }
   }
 
@@ -955,7 +951,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 }
 
 #if HPC_TARGET_ARCH == 90
-enum class PostPrePath { Rows, Retained, Cluster, ReloadPostOutput, SharedPostOutput };
+enum class PostPrePath { kRows, kRetained, kCluster, kReloadPostOutput, kSharedPostOutput };
 
 // Leave Retained's minimum CTA count unspecified. The two-CTA bound makes ptxas
 // increase register use and spill even though the default allocation fits two CTAs.
@@ -969,19 +965,19 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kMinBlocksPerSm)
                                   const float* hc_scale_ptr, const float* hc_base_ptr,
                                   int num_batch, float norm_eps, float hc_eps, float magnitude,
                                   const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
-  if constexpr (kPath == PostPrePath::Cluster) {
+  if constexpr (kPath == PostPrePath::kCluster) {
     ihc_post_pre_cluster_device<kHiddenDim, kClusterBlocks, kFuseRmsNorm, kCastBfloatForNorm,
                                 kUsePDL>(y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr,
-                                         H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
-                                         norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
-  } else if constexpr (kPath == PostPrePath::Retained || kPath == PostPrePath::ReloadPostOutput) {
-    constexpr bool kRetainPostOutput = kPath == PostPrePath::Retained;
+                                         H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, norm_eps,
+                                         hc_eps, magnitude, rms_weight_ptr, rms_eps);
+  } else if constexpr (kPath == PostPrePath::kRetained || kPath == PostPrePath::kReloadPostOutput) {
+    constexpr bool kRetainPostOutput = kPath == PostPrePath::kRetained;
     ihc_post_pre_single_row_device<kHiddenDim, kThreadsPerBlock, kFuseRmsNorm, kCastBfloatForNorm,
                                    kUsePDL, false, false, kRetainPostOutput>(
         y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr,
-        hc_base_ptr, num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
+        hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
   } else {
-    constexpr bool kSharedPost = kPath == PostPrePath::SharedPostOutput;
+    constexpr bool kSharedPost = kPath == PostPrePath::kSharedPostOutput;
     ihc_post_pre_rows_device<kHiddenDim, kRowsPerBlock, kThreadsPerBlock, kEpilogueThreadsPerRow,
                              kFuseRmsNorm, kCastBfloatForNorm, kUsePDL, false, kSharedPost>(
         y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr,
@@ -1026,8 +1022,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                 "cluster blocks must cover the hidden dimension");
   ihc_post_pre_cluster_device<kHiddenDim, kBlocksPerCluster, kFuseRmsNorm, kCastBfloatForNorm,
                               kUsePDL>(y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr,
-                                       H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
-                                       norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
+                                       H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, norm_eps,
+                                       hc_eps, magnitude, rms_weight_ptr, rms_eps);
 }
 
 template <int kHCMult, int kHiddenDim, int kElementsPerThread, int kThreadsPerBlock,
@@ -1046,7 +1042,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kMinBlocksPerSm)
   ihc_post_pre_single_row_device<kHiddenDim, kThreadsPerBlock, kFuseRmsNorm, kCastBfloatForNorm,
                                  kUsePDL, kWeightsAligned32, kUsePairFma>(
       y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr,
-      hc_base_ptr, num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
+      hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
 }
 
 #if HPC_TARGET_ARCH != 90
@@ -1094,7 +1090,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2)
   static_assert(!kFuseRmsNorm || kCastBfloatForNorm, "RMSNorm requires BF16 intermediate");
   static_assert(kAccumulatorGroups == 8, "supported TMEM layout");
   constexpr int kBlockK = 128, kParts = 3;
-  constexpr int kBlocks = ihc_post_pre_num_blocks(kHiddenDim);
+  constexpr int kBlocks = ihc_post_pre_cluster_size(kHiddenDim);
   constexpr int kVecsPerTile = kBlockK / kElementsPerThread;
   constexpr int kRowsPerThread = 64 * kVecsPerTile / kThreadsPerBlock;
   constexpr int kTmemColumns = 128;
@@ -1248,23 +1244,15 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2)
   ihc_tmem_fence_after_sync();
 #pragma unroll
   for (int row_iter = 0; row_iter < kRowsPerThread; ++row_iter) {
-    constexpr int Width = kVecsPerTile < 32 ? kVecsPerTile : 32;
+    constexpr int kWidth = kVecsPerTile < 32 ? kVecsPerTile : 32;
     float total = sq[row_iter];
 #pragma unroll
-    for (int mask = Width / 2; mask > 0; mask /= 2)
+    for (int mask = kWidth / 2; mask > 0; mask /= 2)
       total += __shfl_xor_sync(0xffffffff, total, mask);
     if (tid % kVecsPerTile == 0)
       smem.sq[(row_iter * kThreadsPerBlock + tid) / kVecsPerTile] = total;
-    if constexpr (kVecsPerTile > 32) {
-      if (tid % kVecsPerTile == 32)
-        smem.gate[(row_iter * kThreadsPerBlock + tid) / kVecsPerTile][0] = total;
-    }
   }
   __syncthreads();
-  if constexpr (kVecsPerTile > 32) {
-    if (tid < 64) smem.sq[tid] += smem.gate[tid][0];
-    __syncthreads();
-  }
   if (tid < 128) {
     // Each warp loads one 32-datapath TMEM subpartition.
     auto tAccAll = cute::make_tensor(
@@ -1316,12 +1304,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2)
     }
     const float inv = rsqrtf_ftz(total * (1.f / (4 * kHiddenDim)) + norm_eps);
 #pragma unroll
-    for (int proj = 0; proj < 4; ++proj) {
-      smem.gate[tid][proj] =
-          sigmoid(hc_scale_ptr[0] * (projection[proj] * inv) + hc_base_ptr[proj]) + hc_eps;
-      H_post_out_ptr[(base + tid) * 4 + proj] =
-          magnitude *
-              sigmoid(hc_scale_ptr[1] * (projection[proj + 4] * inv) + hc_base_ptr[proj + 4]) +
+    for (int channel = 0; channel < 4; ++channel) {
+      smem.gate[tid][channel] =
+          sigmoid(hc_scale_ptr[0] * (projection[channel] * inv) + hc_base_ptr[channel]) + hc_eps;
+      H_post_out_ptr[(base + tid) * 4 + channel] =
+          magnitude * sigmoid(hc_scale_ptr[1] * (projection[channel + 4] * inv) +
+                              hc_base_ptr[channel + 4]) +
           hc_eps;
     }
   }
@@ -1329,23 +1317,23 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2)
   const auto* root = cluster.map_shared_rank(&smem, 0);
 #pragma unroll 1
   for (int row = warp; row < valid; row += 8) {
-    constexpr int Chunks = kSlice / (32 * kElementsPerThread);
+    constexpr int kChunks = kSlice / (32 * kElementsPerThread);
     const auto gates = load<float, 4>(&root->gate[row][0]);
     float total = 0;
 #pragma unroll
-    for (int chunk = 0; chunk < Chunks; ++chunk) {
+    for (int chunk = 0; chunk < kChunks; ++chunk) {
       const int col = rank * kSlice + (chunk * 32 + lane) * kElementsPerThread;
       vec_t<float, kElementsPerThread> output{};
       auto* output_pairs = reinterpret_cast<float2*>(&output[0]);
 #pragma unroll
-      for (int proj = 0; proj < 4; ++proj) {
+      for (int channel = 0; channel < 4; ++channel) {
         const auto in = to<float>(load<__nv_bfloat16, kElementsPerThread>(
-            y_ptr + int64_t(base + row) * 4 * kHiddenDim + proj * kHiddenDim + col));
+            y_ptr + int64_t(base + row) * 4 * kHiddenDim + channel * kHiddenDim + col));
         const auto* in2 = reinterpret_cast<const float2*>(&in[0]);
 #pragma unroll
         for (int elem = 0; elem < kElementsPerThread / 2; ++elem)
           output_pairs[elem] =
-              ihc_fma2(make_float2(gates[proj], gates[proj]), in2[elem], output_pairs[elem]);
+              ihc_fma2(make_float2(gates[channel], gates[channel]), in2[elem], output_pairs[elem]);
       }
       const auto bf = to<__nv_bfloat162>(output);
       store(z_ptr + int64_t(base + row) * kHiddenDim + col, bf);
@@ -1494,6 +1482,7 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
       const float sum = warp_reduce_sum_xor(acc_dot[proj]);
       if (lane == 0) smem.partial[(wg - 1) * 4 + proj][warp] = sum;
     }
+    cutlass::arch::warpgroup_reg_dealloc<kPostRegisters>();
   }
   __syncthreads();
   if (tid < 4) {
@@ -1721,44 +1710,46 @@ static cudaError_t launch_pre_head(__nv_bfloat16* output_y_ptr, float* output_H_
 
 #if HPC_TARGET_ARCH == 90
   if constexpr (kHasPost) {
-    const PreConfig cfg = pre_config(num_batch, kHiddenDim);
-    if constexpr (kHiddenDim == 6144) {
-      if (cfg.rows == 2 && cfg.threads == 256) {
-        return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
+    if constexpr (kHiddenDim != 3072) {
+      const PreConfig cfg = pre_config(num_batch, kHiddenDim);
+      if constexpr (kHiddenDim == 6144) {
+        if (cfg.rows == 2 && cfg.threads == 256) {
+          return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
+        }
+        if (cfg.rows == 4 && cfg.threads == 384) {
+          return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 384>{});
+        }
+        if (cfg.rows == 6 && cfg.threads == 256) {
+          return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 256>{});
+        }
+        if (cfg.rows == 4 && cfg.threads == 256) {
+          return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
+        }
+        if (cfg.rows == 8 && cfg.threads == 192) {
+          return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 192>{});
+        }
+        if (cfg.rows == 6 && cfg.threads == 192) {
+          return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 192>{});
+        }
+        if (cfg.rows == 8 && cfg.threads == 128) {
+          return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
+        }
+      } else if constexpr (kHiddenDim == 4096) {
+        if (cfg.rows == 2 && cfg.threads == 256) {
+          return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
+        }
+        if (cfg.rows == 4 && cfg.threads == 256) {
+          return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
+        }
+        if (cfg.rows == 8 && cfg.threads == 128) {
+          return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
+        }
+        if (cfg.rows == 6 && cfg.threads == 128) {
+          return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 128>{});
+        }
       }
-      if (cfg.rows == 4 && cfg.threads == 384) {
-        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 384>{});
-      }
-      if (cfg.rows == 6 && cfg.threads == 256) {
-        return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 256>{});
-      }
-      if (cfg.rows == 4 && cfg.threads == 256) {
-        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
-      }
-      if (cfg.rows == 8 && cfg.threads == 192) {
-        return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 192>{});
-      }
-      if (cfg.rows == 6 && cfg.threads == 192) {
-        return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 192>{});
-      }
-      if (cfg.rows == 8 && cfg.threads == 128) {
-        return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
-      }
-    } else if constexpr (kHiddenDim == 4096) {
-      if (cfg.rows == 2 && cfg.threads == 256) {
-        return launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 256>{});
-      }
-      if (cfg.rows == 4 && cfg.threads == 256) {
-        return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{});
-      }
-      if (cfg.rows == 8 && cfg.threads == 128) {
-        return launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
-      }
-      if (cfg.rows == 6 && cfg.threads == 128) {
-        return launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 128>{});
-      }
-    }
-  }
+    }  // kHiddenDim != 3072
+  }  // kHasPost (pre_config path)
 
   if constexpr (kHasPost) {
     switch (pre_rows_per_block(num_batch, kFuseRmsNorm)) {
@@ -1856,6 +1847,16 @@ static cudaError_t launch_pre_head(__nv_bfloat16* output_y_ptr, float* output_H_
 #endif  // HPC_TARGET_ARCH == 90
 }
 
+// Raise a kernel's dynamic-smem cap once per kernel instantiation; the driver
+// call is not free and sits on the per-launch hot path otherwise. Each unique
+// KernelT (i.e. each template instantiation) gets its own static.
+template <size_t kSmem, typename KernelT>
+static cudaError_t ihc_set_dynamic_smem_once(KernelT kernel) {
+  static const cudaError_t status =
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+  return status;
+}
+
 template <int kHiddenDim, bool kFuseRmsNorm, bool kCastBfloatForNorm, bool kUsePDL>
 static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
                                             __nv_bfloat16* y_ptr, __nv_bfloat16* z_ptr,
@@ -1874,19 +1875,18 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
       reinterpret_cast<uintptr_t>(H_post_in_ptr) % (4 * sizeof(float)) == 0;
 #if HPC_TARGET_ARCH != 90
   constexpr int k6144NonClusterBatchMin = 80;
-  constexpr int kRows2BatchMin = 297;
+  const int kRows2BatchMin = 2 * get_sm_count() + 1;
   const bool weights_aligned32 = (reinterpret_cast<uintptr_t>(w_ptr) & 31) == 0;
   if constexpr (kUsePDL && (!kFuseRmsNorm || kCastBfloatForNorm)) {
     constexpr int kUmmaMin = kHiddenDim == 3072 ? 8960 : 8192;
     if (num_batch >= kUmmaMin && weights_aligned32) {
       constexpr int kUmmaThreads = 256;
-      constexpr int kUmmaBlocks = kernels::ihc_post_pre_num_blocks(kHiddenDim);
+      constexpr int kUmmaBlocks = kernels::ihc_post_pre_cluster_size(kHiddenDim);
       auto kernel =
           kernels::fuse_ihc_post_pre_umma_kernel<4, kHiddenDim, 8, kUmmaThreads, kUsePDL,
                                                  kFuseRmsNorm, kCastBfloatForNorm, true, 8>;
       constexpr size_t kShared = sizeof(kernels::IhcPostPreUmmaStorage<128, 3>);
-      const cudaError_t setup =
-          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
+      const cudaError_t setup = ihc_set_dynamic_smem_once<kShared>(kernel);
       if (setup != cudaSuccess) return setup;
       cudaLaunchConfig_t umma_config{};
       umma_config.gridDim = dim3(((num_batch + 63) / 64) * kUmmaBlocks);
@@ -1927,8 +1927,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
           static_assert(kMidBatchThreads == kernels::kThreeWarpGroupThreads);
           auto kernel = kernels::fuse_ihc_post_pre_warpgroup_pipeline_kernel<kUsePDL>;
           constexpr size_t kShared = sizeof(kernels::IhcPostPreThreeWarpGroupStorage);
-          const cudaError_t setup =
-              cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
+          const cudaError_t setup = ihc_set_dynamic_smem_once<kShared>(kernel);
           if (setup != cudaSuccess) return setup;
           mid_batch_config.dynamicSmemBytes = kShared;
           return cudaLaunchKernelEx(&mid_batch_config, kernel, y_ptr, z_ptr, H_post_out_ptr, xa_ptr,
@@ -1959,33 +1958,31 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
 #if HPC_TARGET_ARCH == 90
   using kernels::PostPrePath;
   // Zero leaves the minimum blocks per SM unspecified for ptxas.
-  auto launch = [&]<int kBlockThreads, PostPrePath kPath = PostPrePath::Rows, int kRowsPerBlock = 1,
-                    int kClusterBlocks = 1, int kMinBlocksPerSm = 0,
-                    int kEpilogueThreads = kBlockThreads>() {
-    config.gridDim = dim3(((num_batch + kRowsPerBlock - 1) / kRowsPerBlock) * kClusterBlocks);
-    config.blockDim = dim3(kBlockThreads);
-    if constexpr (kClusterBlocks > 1) {
-      auto& attr = attrs[config.numAttrs++];
-      attr.id = cudaLaunchAttributeClusterDimension;
-      attr.val.clusterDim.x = kClusterBlocks;
-      attr.val.clusterDim.y = 1;
-      attr.val.clusterDim.z = 1;
-    }
-    auto kernel =
-        kernels::fuse_ihc_post_pre_sm90_kernel<kHiddenDim, kBlockThreads, kPath, kRowsPerBlock,
-                                               kClusterBlocks, kMinBlocksPerSm, kUsePDL,
-                                               kFuseRmsNorm, kCastBfloatForNorm, kEpilogueThreads>;
-    if constexpr (kPath == PostPrePath::SharedPostOutput) {
-      constexpr size_t kShared = kRowsPerBlock * 4 * kHiddenDim * sizeof(__nv_bfloat16);
-      const cudaError_t setup =
-          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
-      if (setup != cudaSuccess) return setup;
-      config.dynamicSmemBytes = kShared;
-    }
-    return cudaLaunchKernelEx(&config, kernel, y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr,
-                              H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch, norm_eps,
-                              hc_eps, magnitude, rms_weight_ptr, rms_eps);
-  };
+  auto launch =
+      [&]<int kBlockThreads, PostPrePath kPath = PostPrePath::kRows, int kRowsPerBlock = 1,
+          int kClusterBlocks = 1, int kMinBlocksPerSm = 0, int kEpilogueThreads = kBlockThreads>() {
+        config.gridDim = dim3(((num_batch + kRowsPerBlock - 1) / kRowsPerBlock) * kClusterBlocks);
+        config.blockDim = dim3(kBlockThreads);
+        if constexpr (kClusterBlocks > 1) {
+          auto& attr = attrs[config.numAttrs++];
+          attr.id = cudaLaunchAttributeClusterDimension;
+          attr.val.clusterDim.x = kClusterBlocks;
+          attr.val.clusterDim.y = 1;
+          attr.val.clusterDim.z = 1;
+        }
+        auto kernel = kernels::fuse_ihc_post_pre_sm90_kernel<
+            kHiddenDim, kBlockThreads, kPath, kRowsPerBlock, kClusterBlocks, kMinBlocksPerSm,
+            kUsePDL, kFuseRmsNorm, kCastBfloatForNorm, kEpilogueThreads>;
+        if constexpr (kPath == PostPrePath::kSharedPostOutput) {
+          constexpr size_t kShared = kRowsPerBlock * 4 * kHiddenDim * sizeof(__nv_bfloat16);
+          const cudaError_t setup = ihc_set_dynamic_smem_once<kShared>(kernel);
+          if (setup != cudaSuccess) return setup;
+          config.dynamicSmemBytes = kShared;
+        }
+        return cudaLaunchKernelEx(&config, kernel, y_ptr, z_ptr, H_post_out_ptr, xa_ptr,
+                                  residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr,
+                                  num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
+      };
 
   if (!post_gates_aligned) {
     return launch.template operator()<kThreads>();
@@ -1995,20 +1992,20 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
   const int waves = 1 + (num_batch - 1) / sm_count;
   if constexpr (kHiddenDim == 3072) {
     if (waves == 4 || (waves == 5 && 16 * int64_t(num_batch) <= 65 * sm_count)) {
-      return launch.template operator()<kHiddenThreads, PostPrePath::SharedPostOutput, 2, 1, 2,
-                                        kHiddenThreads / 2>();
+      return launch.template
+      operator()<kHiddenThreads, PostPrePath::kSharedPostOutput, 2, 1, 2, kHiddenThreads / 2>();
     }
     if ((waves == 6 && 2 * int64_t(num_batch) <= 11 * sm_count) || waves == 8 || waves == 16 ||
         num_batch >= 3072) {
-      return launch.template operator()<128, PostPrePath::SharedPostOutput, 2, 1, 3, 64>();
+      return launch.template operator()<128, PostPrePath::kSharedPostOutput, 2, 1, 3, 64>();
     }
   } else if constexpr (kHiddenDim == 4096) {
     if (num_batch >= 3 * sm_count && waves <= 4) {
-      return launch.template operator()<kThreads, PostPrePath::SharedPostOutput, 2, 1, 2, 128>();
+      return launch.template operator()<kThreads, PostPrePath::kSharedPostOutput, 2, 1, 2, 128>();
     }
-  } else if (waves == 4 && ((kFuseRmsNorm && !kCastBfloatForNorm) ||
-                            8 * num_batch >= 31 * sm_count)) {
-    return launch.template operator()<kThreads, PostPrePath::SharedPostOutput, 2, 1, 2, 128>();
+  } else if (waves == 4 &&
+             ((kFuseRmsNorm && !kCastBfloatForNorm) || 8 * num_batch >= 31 * sm_count)) {
+    return launch.template operator()<kThreads, PostPrePath::kSharedPostOutput, 2, 1, 2, 128>();
   }
   if constexpr (kHiddenDim != 3072) {
     // Split the hidden dimension across CTAs when there are few tokens to schedule.
@@ -2016,15 +2013,16 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
     if (num_batch <= cluster_limit) {
       constexpr int kClusterBlocks = kHiddenDim == 6144 ? 8 : 4;
       constexpr int kClusterThreads = kHiddenThreads / kClusterBlocks;
-      return launch.template operator()<kClusterThreads, PostPrePath::Cluster, 1, kClusterBlocks>();
+      return launch
+          .template operator()<kClusterThreads, PostPrePath::kCluster, 1, kClusterBlocks>();
     }
   }
   if (num_batch <= sm_count) {
-    return launch.template operator()<kHiddenThreads, PostPrePath::Retained>();
+    return launch.template operator()<kHiddenThreads, PostPrePath::kRetained>();
   }
   if (waves <= 2) {
     constexpr int kMinBlocks = kHiddenDim == 6144 ? 0 : 1;
-    return launch.template operator()<kHiddenThreads, PostPrePath::Rows, 2, 1, kMinBlocks>();
+    return launch.template operator()<kHiddenThreads, PostPrePath::kRows, 2, 1, kMinBlocks>();
   }
   if constexpr (kHiddenDim == 6144) {
     if (waves <= 4) {
@@ -2034,42 +2032,39 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
       if constexpr (kFuseRmsNorm) {
         return launch.template operator()<96>();
       } else {
-        return launch.template operator()<kThreads, PostPrePath::Rows, 2>();
+        return launch.template operator()<kThreads, PostPrePath::kRows, 2>();
       }
     }
-    return launch.template operator()<kHiddenThreads / 2, PostPrePath::Rows, 1, 1, 2>();
+    return launch.template operator()<kHiddenThreads / 2, PostPrePath::kRows, 1, 1, 2>();
   } else if constexpr (kHiddenDim == 4096) {
     if (waves <= 3) {
       return launch.template operator()<kThreads>();
     }
-    if (waves == 4) {
-      return launch.template operator()<kThreads, PostPrePath::Rows, 2, 1, 2>();
-    }
     if (waves == 5 && kFuseRmsNorm && kCastBfloatForNorm) {
-      return launch.template operator()<kThreads, PostPrePath::Rows, 2>();
+      return launch.template operator()<kThreads, PostPrePath::kRows, 2>();
     }
-    return launch.template operator()<kHiddenThreads / 2, PostPrePath::Retained>();
+    return launch.template operator()<kHiddenThreads / 2, PostPrePath::kRetained>();
   } else {
     static_assert(kHiddenDim == 3072);
-    if (waves <= 4 || waves == 8 || (kFuseRmsNorm && waves >= 11 && waves <= 13)) {
-      return launch.template operator()<kHiddenThreads, PostPrePath::Rows, 2, 1, 2>();
+    if (waves <= 4 || (kFuseRmsNorm && waves >= 11 && waves <= 13)) {
+      return launch.template operator()<kHiddenThreads, PostPrePath::kRows, 2, 1, 2>();
     }
     if ((waves <= 6 && 2 * num_batch <= (2 * waves - 1) * sm_count) || waves == 7) {
       // Reread y with fewer registers so more CTAs can be resident.
-      return launch.template operator()<128, PostPrePath::ReloadPostOutput>();
+      return launch.template operator()<128, PostPrePath::kReloadPostOutput>();
     }
     if (waves <= 5) {
       return launch.template operator()<kThreads>();
     }
-    if (waves == 9 || num_batch >= 3072) {
+    if (waves == 9) {
       return launch.template operator()<kHiddenThreads>();
     }
-    return launch.template operator()<kHiddenThreads / 2, PostPrePath::Retained>();
+    return launch.template operator()<kHiddenThreads / 2, PostPrePath::kRetained>();
   }
 #else
   if constexpr (kHiddenDim == 6144) {
     if (num_batch < k6144NonClusterBatchMin && post_gates_aligned) {
-      constexpr int kBlocks = kernels::ihc_post_pre_num_blocks(kHiddenDim);
+      constexpr int kBlocks = kernels::ihc_post_pre_cluster_size(kHiddenDim);
       constexpr int kClusterThreads = kHiddenDim / (kBlocks * kElementsPerThread);
       config.gridDim = dim3(num_batch * kBlocks);
       config.blockDim = dim3(kClusterThreads);
@@ -2116,7 +2111,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
     return weights_aligned32 ? launch(std::true_type{}) : launch(std::false_type{});
   } else {
     static_assert(kHiddenDim == 4096 || kHiddenDim == 3072, "supported hidden dimensions");
-    constexpr int kClusterBlocks = kernels::ihc_post_pre_num_blocks(kHiddenDim);
+    constexpr int kClusterBlocks = kernels::ihc_post_pre_cluster_size(kHiddenDim);
     constexpr int kClusterThreads = kHiddenDim / (kClusterBlocks * kElementsPerThread);
     if (num_batch <= 128 && post_gates_aligned) {
       config.gridDim = dim3(num_batch * kClusterBlocks);
@@ -2145,7 +2140,11 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
                                   residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr,
                                   num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
       };
-      return weights_aligned32 ? launch(std::true_type{}) : launch(std::false_type{});
+      if constexpr (kHiddenDim == 4096) {
+        return launch(std::false_type{});
+      } else {
+        return weights_aligned32 ? launch(std::true_type{}) : launch(std::false_type{});
+      }
     }
     auto launch = [&](auto aligned32_tag) {
       constexpr bool kWeightsAligned32 = decltype(aligned32_tag)::value;
@@ -2156,7 +2155,11 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
                                 H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch,
                                 norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
     };
-    return weights_aligned32 ? launch(std::true_type{}) : launch(std::false_type{});
+    if constexpr (kHiddenDim == 4096) {
+      return launch(std::false_type{});
+    } else {
+      return weights_aligned32 ? launch(std::true_type{}) : launch(std::false_type{});
+    }
   }
 #endif
 }
@@ -2234,17 +2237,17 @@ static cudaError_t launch_post(__nv_bfloat16* output_ptr, const __nv_bfloat16* x
   }
   const PostConfig cfg = post_config(num_batch, kHiddenDim);
 
-  auto go = [&](auto threads_tag) {
+  auto launch_post = [&](auto threads_tag) {
     return launch_post_shape<kHiddenDim, decltype(threads_tag)::value>(
         output_ptr, x_ptr, residual_ptr, H_post_ptr, num_batch, cfg.splits, stream, use_pdl);
   };
 
   if constexpr (kHiddenDim == 4096) {
     if (cfg.threads == 256) {
-      return go(std::integral_constant<int, 256>{});
+      return launch_post(std::integral_constant<int, 256>{});
     }
   }
-  return go(std::integral_constant<int, kPostThreadsPerBlock>{});
+  return launch_post(std::integral_constant<int, kPostThreadsPerBlock>{});
 }
 
 cudaError_t fuse_ihc_pre_async(__nv_bfloat16* output_y_ptr, float* output_H_post_ptr,
