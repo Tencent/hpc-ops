@@ -1975,7 +1975,8 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
             kUsePDL, kFuseRmsNorm, kCastBfloatForNorm, kEpilogueThreads>;
         if constexpr (kPath == PostPrePath::kSharedPostOutput) {
           constexpr size_t kShared = kRowsPerBlock * 4 * kHiddenDim * sizeof(__nv_bfloat16);
-          const cudaError_t setup = ihc_set_dynamic_smem_once<kShared>(kernel);
+          const cudaError_t setup =
+              cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
           if (setup != cudaSuccess) return setup;
           config.dynamicSmemBytes = kShared;
         }
