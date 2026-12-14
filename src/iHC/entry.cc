@@ -92,7 +92,7 @@ std::tuple<torch::Tensor, torch::Tensor> fuse_ihc_pre_entry(
               "fuse_ihc_pre: splitk_mode=1 (force Split-K) is not supported for shape "
               "(num_batch=",
               num_batch, ", hidden_dim=", hidden_dim, ", fuse_rms_norm=", fuse_rms_norm, ")");
-  cudaError_t status;
+  cudaError_t status = cudaSuccess;
   HPC_ARCH_DISPATCH_ANY("fuse_ihc_pre", (90, 100, 103, 120), {
     if (scratch_floats != 0) {
       torch::Tensor scratch =
@@ -176,7 +176,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_ihc_post_pre_entry(
   torch::Tensor z = torch::empty({num_batch, hidden_dim}, options);
   torch::Tensor H_post_out = torch::empty({num_batch, hc_mult}, options.dtype(torch::kFloat32));
 
-  cudaError_t status;
+  cudaError_t status = cudaSuccess;
   HPC_ARCH_DISPATCH_ANY(
       "fuse_ihc_post_pre", (90, 100, 103, 120),
       status = fuse_ihc_post_pre_async(
@@ -237,7 +237,7 @@ torch::Tensor fuse_ihc_post_entry(const torch::Tensor &x, const torch::Tensor &r
   const auto *H_post_ptr = reinterpret_cast<const float *>(H_post.const_data_ptr());
   auto *output_ptr = reinterpret_cast<__nv_bfloat16 *>(output.mutable_data_ptr());
 
-  cudaError_t status;
+  cudaError_t status = cudaSuccess;
   HPC_ARCH_DISPATCH_ANY("fuse_ihc_post", (90, 100, 103, 120),
                         status = fuse_ihc_post_async(output_ptr, x_ptr, residual_ptr, H_post_ptr,
                                                      num_batch, hc_mult, hidden_dim, stream));
@@ -317,7 +317,7 @@ torch::Tensor fuse_ihc_head_entry(const torch::Tensor &x, const torch::Tensor &w
               "fuse_ihc_head: splitk_mode=1 (force Split-K) is not supported for shape "
               "(num_batch=",
               num_batch, ", hidden_dim=", hidden_dim, ", fuse_rms_norm=", fuse_rms_norm, ")");
-  cudaError_t status;
+  cudaError_t status = cudaSuccess;
   HPC_ARCH_DISPATCH_ANY("fuse_ihc_head", (90, 100, 103, 120), {
     if (scratch_floats != 0) {
       torch::Tensor scratch =
