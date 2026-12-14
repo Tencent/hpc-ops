@@ -13,7 +13,7 @@
 #include "src/iHC/iHC.h"
 #include "src/utils/utils.cuh"
 
-#if HPC_ARCH_IN((100, 103))
+#if HPC_TARGET_ARCH != 90
 #include "cute/arch/copy_sm100.hpp"
 #include "cute/arch/tmem_allocator_sm100.hpp"
 #include "cute/atom/mma_traits_sm100.hpp"
@@ -1047,7 +1047,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kMinBlocksPerSm)
       hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
 }
 
-#if HPC_ARCH_IN((100, 103))
+#if HPC_TARGET_ARCH != 90
 __device__ __forceinline__ void ihc_tmem_fence_before_sync() {
   asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
 }
@@ -1527,7 +1527,7 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
   if constexpr (kUsePDL) cudaTriggerProgrammaticLaunchCompletion();
 }
 
-#endif  // HPC_ARCH_IN((100, 103))
+#endif  // HPC_TARGET_ARCH != 90
 
 }  // namespace kernels
 
@@ -1879,9 +1879,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
   constexpr int k6144NonClusterBatchMin = 80;
   const int kRows2BatchMin = 2 * get_sm_count() + 1;
   const bool weights_aligned32 = (reinterpret_cast<uintptr_t>(w_ptr) & 31) == 0;
-#endif
-#if HPC_ARCH_IN((100, 103))
-  if constexpr (kUsePDL && (!kFuseRmsNorm || kCastBfloatForNorm)) {
+  if constexpr (HPC_ARCH_IS_SM10X && kUsePDL && (!kFuseRmsNorm || kCastBfloatForNorm)) {
     constexpr int kUmmaMin = kHiddenDim == 3072 ? 8960 : 8192;
     if (num_batch >= kUmmaMin && weights_aligned32) {
       constexpr int kUmmaThreads = 256;
