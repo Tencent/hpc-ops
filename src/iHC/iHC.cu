@@ -13,7 +13,7 @@
 #include "src/iHC/iHC.h"
 #include "src/utils/utils.cuh"
 
-#if HPC_TARGET_ARCH != 90
+#if HPC_ARCH_IS_SM10X
 #include "cute/arch/copy_sm100.hpp"
 #include "cute/arch/tmem_allocator_sm100.hpp"
 #include "cute/atom/mma_traits_sm100.hpp"
@@ -1047,7 +1047,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kMinBlocksPerSm)
       hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
 }
 
-#if HPC_TARGET_ARCH != 90
+#if HPC_ARCH_IS_SM10X
 __device__ __forceinline__ void ihc_tmem_fence_before_sync() {
   asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
 }
@@ -1527,7 +1527,7 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
   if constexpr (kUsePDL) cudaTriggerProgrammaticLaunchCompletion();
 }
 
-#endif  // HPC_TARGET_ARCH != 90
+#endif  // HPC_ARCH_IS_SM10X
 
 }  // namespace kernels
 
@@ -1875,11 +1875,13 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
   // Cluster and specialized single-row kernels vectorize the four input gates.
   const bool post_gates_aligned =
       reinterpret_cast<uintptr_t>(H_post_in_ptr) % (4 * sizeof(float)) == 0;
-#if HPC_TARGET_ARCH != 90
+#if HPC_ARCH_IS_BLACKWELL
   constexpr int k6144NonClusterBatchMin = 80;
   const int kRows2BatchMin = 2 * get_sm_count() + 1;
   const bool weights_aligned32 = (reinterpret_cast<uintptr_t>(w_ptr) & 31) == 0;
-  if constexpr (HPC_ARCH_IS_SM10X && kUsePDL && (!kFuseRmsNorm || kCastBfloatForNorm)) {
+#endif
+#if HPC_ARCH_IS_SM10X
+  if constexpr (kUsePDL && (!kFuseRmsNorm || kCastBfloatForNorm)) {
     constexpr int kUmmaMin = kHiddenDim == 3072 ? 8960 : 8192;
     if (num_batch >= kUmmaMin && weights_aligned32) {
       constexpr int kUmmaThreads = 256;
@@ -2064,7 +2066,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
     }
     return launch.template operator()<kHiddenThreads / 2, PostPrePath::kRetained>();
   }
-#else
+#elif HPC_ARCH_IS_BLACKWELL
   if constexpr (kHiddenDim == 6144) {
     if (num_batch < k6144NonClusterBatchMin && post_gates_aligned) {
       constexpr int kBlocks = kernels::ihc_post_pre_cluster_size(kHiddenDim);
@@ -2164,6 +2166,8 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
       return weights_aligned32 ? launch(std::true_type{}) : launch(std::false_type{});
     }
   }
+#else
+  return cudaErrorNotSupported;
 #endif
 }
 
@@ -2221,7 +2225,7 @@ struct PostConfig {
 
 static constexpr PostConfig post_config(int num_batch, int hidden_dim) {
   int threads = kPostThreadsPerBlock;
-#if HPC_TARGET_ARCH != 90
+#if HPC_ARCH_IS_BLACKWELL
   if (hidden_dim == 4096 && num_batch >= 4096) {
     threads = 256;
   }

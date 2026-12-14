@@ -114,6 +114,7 @@ int get_sm_arch();
 #define HPC_ARCH_IN_5(a, ...) (HPC_ARCH_IN_1(a) || HPC_ARCH_IN_4(__VA_ARGS__))
 
 #define HPC_ARCH_IS_SM10X HPC_ARCH_IN((100, 103))
+#define HPC_ARCH_IS_BLACKWELL (HPC_ARCH_IS_SM10X || HPC_TARGET_ARCH == 120)
 
 #define HPC_ARCH_STRINGIFY(...) HPC_ARCH_STRINGIFY_(__VA_ARGS__)
 #define HPC_ARCH_STRINGIFY_(...) #__VA_ARGS__
