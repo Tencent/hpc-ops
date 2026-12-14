@@ -4,6 +4,7 @@
 #include <cooperative_groups.h>
 #include <cuda.h>
 
+#include <algorithm>
 #include <type_traits>
 
 #include "cute/arch/simd_sm100.hpp"
@@ -11,7 +12,7 @@
 #include "src/iHC/iHC.h"
 #include "src/utils/utils.cuh"
 
-#if HPC_TARGET_ARCH != 90
+#if HPC_ARCH_IN((100, 103))
 #include "cute/arch/copy_sm100.hpp"
 #include "cute/arch/tmem_allocator_sm100.hpp"
 #include "cute/atom/mma_traits_sm100.hpp"
@@ -165,9 +166,9 @@ __device__ __forceinline__ void ihc_mix_epilogue(__nv_bfloat16* z_ptr, const __n
           auto* output_pairs = reinterpret_cast<float2*>(&output[0]);
           const auto* weight_pairs = reinterpret_cast<const float2*>(&rms_weights[0]);
 #pragma unroll
-          for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
-            output_pairs[pair] = ihc_mul2(ihc_mul2(output_pairs[pair], make_float2(scale, scale)),
-                                          weight_pairs[pair]);
+          for (int ipair = 0; ipair < kElementsPerThread / 2; ++ipair) {
+            output_pairs[ipair] = ihc_mul2(ihc_mul2(output_pairs[ipair], make_float2(scale, scale)),
+                                           weight_pairs[ipair]);
           }
           store(z_row_ptr + col, to<__nv_bfloat16>(output));
         }
@@ -704,17 +705,17 @@ __device__ __forceinline__ void ihc_pre_accumulate(const __nv_bfloat16* x_ptr, c
           x_ptr + static_cast<int64_t>(row_base + row_idx) * kHCDim + iflat));
       const auto* x2 = reinterpret_cast<const float2*>(&reg_x[0]);
 #pragma unroll
-      for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
-        acc_sqsum[row_idx] += x2[pair].x * x2[pair].x;
-        acc_sqsum[row_idx] += x2[pair].y * x2[pair].y;
+      for (int ipair = 0; ipair < kElementsPerThread / 2; ++ipair) {
+        acc_sqsum[row_idx] += x2[ipair].x * x2[ipair].x;
+        acc_sqsum[row_idx] += x2[ipair].y * x2[ipair].y;
       }
 #pragma unroll
       for (int proj = 0; proj < kProjRows; ++proj) {
         const auto* w2 = reinterpret_cast<const float2*>(&reg_w[proj][0]);
 #pragma unroll
-        for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
-          acc_dot[row_idx][proj] += x2[pair].x * w2[pair].x;
-          acc_dot[row_idx][proj] += x2[pair].y * w2[pair].y;
+        for (int ipair = 0; ipair < kElementsPerThread / 2; ++ipair) {
+          acc_dot[row_idx][proj] += x2[ipair].x * w2[ipair].x;
+          acc_dot[row_idx][proj] += x2[ipair].y * w2[ipair].y;
         }
       }
     }
@@ -937,9 +938,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     const auto* r2 = reinterpret_cast<const float2*>(&reg_residual[0]);
     const float gate = reg_H_post[channel];
 #pragma unroll
-    for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
-      o2[pair].x = gate * x2[pair].x + r2[pair].x;
-      o2[pair].y = gate * x2[pair].y + r2[pair].y;
+    for (int ipair = 0; ipair < kElementsPerThread / 2; ++ipair) {
+      o2[ipair].x = gate * x2[ipair].x + r2[ipair].x;
+      o2[ipair].y = gate * x2[ipair].y + r2[ipair].y;
     }
 
     store(output_row_ptr + channel * kHiddenDim, to<__nv_bfloat16>(reg_output));
@@ -1045,7 +1046,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kMinBlocksPerSm)
       hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
 }
 
-#if HPC_TARGET_ARCH != 90
+#if HPC_ARCH_IN((100, 103))
 __device__ __forceinline__ void ihc_tmem_fence_before_sync() {
   asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
 }
@@ -1439,9 +1440,9 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
         const auto* xa_pairs = reinterpret_cast<const float2*>(&xa[0]);
         const auto* residual_pairs = reinterpret_cast<const float2*>(&residual[0]);
 #pragma unroll
-        for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
-          output_pairs[pair] =
-              ihc_fma2(make_float2(gate, gate), xa_pairs[pair], residual_pairs[pair]);
+        for (int ipair = 0; ipair < kElementsPerThread / 2; ++ipair) {
+          output_pairs[ipair] =
+              ihc_fma2(make_float2(gate, gate), xa_pairs[ipair], residual_pairs[ipair]);
         }
         const auto rounded = to<__nv_bfloat16>(output);
         store(y_ptr + flat, rounded);
@@ -1515,8 +1516,8 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
         const auto* input_pairs = reinterpret_cast<const float2*>(&values[0]);
         const float2 gate = make_float2(gates[channel], gates[channel]);
 #pragma unroll
-        for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
-          output_pairs[pair] = ihc_fma2(gate, input_pairs[pair], output_pairs[pair]);
+        for (int ipair = 0; ipair < kElementsPerThread / 2; ++ipair) {
+          output_pairs[ipair] = ihc_fma2(gate, input_pairs[ipair], output_pairs[ipair]);
         }
       }
       store(z_ptr + row_offset + col, to<__nv_bfloat16>(output));
@@ -1525,7 +1526,7 @@ __global__ void __launch_bounds__(kThreeWarpGroupThreads, 2)
   if constexpr (kUsePDL) cudaTriggerProgrammaticLaunchCompletion();
 }
 
-#endif  // HPC_TARGET_ARCH != 90
+#endif  // HPC_ARCH_IN((100, 103))
 
 }  // namespace kernels
 
@@ -1873,10 +1874,13 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
   // Cluster and specialized single-row kernels vectorize the four input gates.
   const bool post_gates_aligned =
       reinterpret_cast<uintptr_t>(H_post_in_ptr) % (4 * sizeof(float)) == 0;
-#if HPC_TARGET_ARCH != 90
+#if HPC_ARCH_IN((100, 103, 120))
   constexpr int k6144NonClusterBatchMin = 80;
   const int kRows2BatchMin = 2 * get_sm_count() + 1;
   const bool weights_aligned32 = (reinterpret_cast<uintptr_t>(w_ptr) & 31) == 0;
+#endif
+  // SM120 uses the cluster, retained and row kernels below without TMEM or setmaxnreg.
+#if HPC_ARCH_IN((100, 103))
   if constexpr (kUsePDL && (!kFuseRmsNorm || kCastBfloatForNorm)) {
     constexpr int kUmmaMin = kHiddenDim == 3072 ? 8960 : 8192;
     if (num_batch >= kUmmaMin && weights_aligned32) {
@@ -1946,7 +1950,7 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
       }
     }
   }
-#endif
+#endif  // HPC_ARCH_IN((100, 103))
   cudaLaunchConfig_t config{};
   config.stream = stream;
   cudaLaunchAttribute attrs[2]{};
@@ -1960,30 +1964,32 @@ static cudaError_t launch_fuse_ihc_post_pre(int num_batch, cudaStream_t stream,
   // Zero leaves the minimum blocks per SM unspecified for ptxas.
   auto launch =
       [&]<int kBlockThreads, PostPrePath kPath = PostPrePath::kRows, int kRowsPerBlock = 1,
-          int kClusterBlocks = 1, int kMinBlocksPerSm = 0, int kEpilogueThreads = kBlockThreads>() {
-        config.gridDim = dim3(((num_batch + kRowsPerBlock - 1) / kRowsPerBlock) * kClusterBlocks);
-        config.blockDim = dim3(kBlockThreads);
-        if constexpr (kClusterBlocks > 1) {
-          auto& attr = attrs[config.numAttrs++];
-          attr.id = cudaLaunchAttributeClusterDimension;
-          attr.val.clusterDim.x = kClusterBlocks;
-          attr.val.clusterDim.y = 1;
-          attr.val.clusterDim.z = 1;
-        }
-        auto kernel = kernels::fuse_ihc_post_pre_sm90_kernel<
-            kHiddenDim, kBlockThreads, kPath, kRowsPerBlock, kClusterBlocks, kMinBlocksPerSm,
-            kUsePDL, kFuseRmsNorm, kCastBfloatForNorm, kEpilogueThreads>;
-        if constexpr (kPath == PostPrePath::kSharedPostOutput) {
-          constexpr size_t kShared = kRowsPerBlock * 4 * kHiddenDim * sizeof(__nv_bfloat16);
-          const cudaError_t setup =
-              cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
-          if (setup != cudaSuccess) return setup;
-          config.dynamicSmemBytes = kShared;
-        }
-        return cudaLaunchKernelEx(&config, kernel, y_ptr, z_ptr, H_post_out_ptr, xa_ptr,
-                                  residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr,
-                                  num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
-      };
+          int kClusterBlocks = 1, int kMinBlocksPerSm = 0, int kEpilogueThreads = kBlockThreads>()
+      -> cudaError_t {
+    config.gridDim = dim3(((num_batch + kRowsPerBlock - 1) / kRowsPerBlock) * kClusterBlocks);
+    config.blockDim = dim3(kBlockThreads);
+    if constexpr (kClusterBlocks > 1) {
+      auto& attr = attrs[config.numAttrs++];
+      attr.id = cudaLaunchAttributeClusterDimension;
+      attr.val.clusterDim.x = kClusterBlocks;
+      attr.val.clusterDim.y = 1;
+      attr.val.clusterDim.z = 1;
+    }
+    auto kernel =
+        kernels::fuse_ihc_post_pre_sm90_kernel<kHiddenDim, kBlockThreads, kPath, kRowsPerBlock,
+                                               kClusterBlocks, kMinBlocksPerSm, kUsePDL,
+                                               kFuseRmsNorm, kCastBfloatForNorm, kEpilogueThreads>;
+    if constexpr (kPath == PostPrePath::kSharedPostOutput) {
+      constexpr size_t kShared = kRowsPerBlock * 4 * kHiddenDim * sizeof(__nv_bfloat16);
+      const cudaError_t setup =
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
+      if (setup != cudaSuccess) return setup;
+      config.dynamicSmemBytes = kShared;
+    }
+    return cudaLaunchKernelEx(&config, kernel, y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr,
+                              H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr, num_batch, norm_eps,
+                              hc_eps, magnitude, rms_weight_ptr, rms_eps);
+  };
 
   if (!post_gates_aligned) {
     return launch.template operator()<kThreads>();

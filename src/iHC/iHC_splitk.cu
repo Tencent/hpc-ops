@@ -73,9 +73,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     const auto* input_pairs = reinterpret_cast<const float2*>(&reg_x[0]);
 
 #pragma unroll
-    for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
-      acc_sqsum += input_pairs[pair].x * input_pairs[pair].x;
-      acc_sqsum += input_pairs[pair].y * input_pairs[pair].y;
+    for (int ipair = 0; ipair < kElementsPerThread / 2; ++ipair) {
+      acc_sqsum += input_pairs[ipair].x * input_pairs[ipair].x;
+      acc_sqsum += input_pairs[ipair].y * input_pairs[ipair].y;
     }
 
 #pragma unroll
@@ -89,9 +89,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 
       const auto* weight_pairs = reinterpret_cast<const float2*>(&reg_w[0]);
 #pragma unroll
-      for (int pair = 0; pair < kElementsPerThread / 2; ++pair) {
-        acc_dot[proj] += input_pairs[pair].x * weight_pairs[pair].x;
-        acc_dot[proj] += input_pairs[pair].y * weight_pairs[pair].y;
+      for (int ipair = 0; ipair < kElementsPerThread / 2; ++ipair) {
+        acc_dot[proj] += input_pairs[ipair].x * weight_pairs[ipair].x;
+        acc_dot[proj] += input_pairs[ipair].y * weight_pairs[ipair].y;
       }
     }
   }

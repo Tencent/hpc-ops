@@ -9,9 +9,16 @@
 #include <tuple>
 
 #include "src/iHC/iHC.h"
+#include "src/utils/utils.h"
 
 namespace hpc {
 namespace iHC {
+
+static void check_ihc_arch(const char *op) {
+  if (get_sm_arch() != HPC_TARGET_ARCH) {
+    throw_arch_not_supported(op, "90, 100, 103, 120");
+  }
+}
 
 static splitk::DispatchMode parse_splitk_mode(int64_t mode) {
   TORCH_CHECK(mode >= 0 && mode <= 2, "splitk_mode must be 0 (auto), 1 (split-K), or 2 (row), got ",
@@ -25,6 +32,7 @@ std::tuple<torch::Tensor, torch::Tensor> fuse_ihc_pre_entry(
     std::optional<torch::Tensor> rms_weight, double rms_eps, bool cast_bfloat_for_norm,
     int64_t splitk_mode) {
   const auto mode = parse_splitk_mode(splitk_mode);
+  check_ihc_arch("fuse_ihc_pre");
   auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
 
   TORCH_CHECK(x.is_contiguous(), "x tensor must be contiguous");
@@ -116,6 +124,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_ihc_post_pre_entry(
     const torch::Tensor &w, const torch::Tensor &hc_scale, const torch::Tensor &hc_base,
     double norm_eps, double hc_eps, double magnitude, std::optional<torch::Tensor> rms_weight,
     double rms_eps, bool cast_bfloat_for_norm) {
+  check_ihc_arch("fuse_ihc_post_pre");
   auto stream = at::cuda::getCurrentCUDAStream(xa.get_device());
 
   for (const auto *t : {&xa, &residual, &H_post_in, &w, &hc_scale, &hc_base}) {
@@ -192,6 +201,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_ihc_post_pre_entry(
 
 torch::Tensor fuse_ihc_post_entry(const torch::Tensor &x, const torch::Tensor &residual,
                                   const torch::Tensor &H_post) {
+  check_ihc_arch("fuse_ihc_post");
   auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
 
   TORCH_CHECK(x.is_contiguous(), "x tensor must be contiguous");
@@ -245,6 +255,7 @@ torch::Tensor fuse_ihc_head_entry(const torch::Tensor &x, const torch::Tensor &w
                                   std::optional<torch::Tensor> rms_weight, double rms_eps,
                                   bool cast_bfloat_for_norm, int64_t splitk_mode) {
   const auto mode = parse_splitk_mode(splitk_mode);
+  check_ihc_arch("fuse_ihc_head");
   auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
 
   TORCH_CHECK(x.is_contiguous(), "x tensor must be contiguous");
