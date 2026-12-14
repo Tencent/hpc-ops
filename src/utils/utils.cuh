@@ -368,10 +368,11 @@ __device__ __forceinline__ float warp_reduce_max_down(float x) {
 
 __device__ __forceinline__ float half_warp_reduce_max_down(float x) {
   const int width = 16;
+  const unsigned mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
 
 #pragma unroll
   for (int ioffset = width / 2; ioffset >= 1; ioffset /= 2) {
-    x = fmaxf(x, __shfl_xor_sync(0xFFFFFFFF, x, ioffset, width));
+    x = fmaxf(x, __shfl_xor_sync(mask, x, ioffset, width));
   }
 
   return x;
