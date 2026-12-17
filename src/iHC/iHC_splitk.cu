@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
+#include <utility>
 
 #include "src/iHC/iHC.h"
 #include "src/utils/utils.cuh"
