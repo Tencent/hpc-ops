@@ -15,7 +15,9 @@ cudaError_t launch_post_pre_arch(int num_batch, cudaStream_t stream, __nv_bfloat
                                  const float* hc_scale_ptr, const float* hc_base_ptr,
                                  float norm_eps, float hc_eps, float magnitude,
                                  const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
-  return launch_post_pre_generic<kHiddenDim, kFuseRmsNorm, kCastBfloatForNorm, kUsePDL>(
+  constexpr int kPairFmaWaves = kHiddenDim == 3072 ? 2 : 0;
+  return launch_post_pre_generic<kHiddenDim, kFuseRmsNorm, kCastBfloatForNorm, kUsePDL,
+                                 kPairFmaWaves>(
       num_batch, stream, y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr,
       hc_scale_ptr, hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
 }

@@ -791,9 +791,6 @@ cudaError_t launch_post_pre_arch(int num_batch, cudaStream_t stream, __nv_bfloat
   if (num_batch == 0) {
     return cudaSuccess;
   }
-  const bool post_gates_aligned =
-      reinterpret_cast<uintptr_t>(H_post_in_ptr) % (kPostPreHCMult * sizeof(float)) == 0;
-  const int rows2_batch_min = 2 * get_sm_count() + 1;
   const bool weights_aligned32 = (reinterpret_cast<uintptr_t>(w_ptr) & 31) == 0;
 
   if constexpr (kUsePDL && (!kFuseRmsNorm || kCastBfloatForNorm)) {
@@ -805,51 +802,34 @@ cudaError_t launch_post_pre_arch(int num_batch, cudaStream_t stream, __nv_bfloat
           w_ptr, hc_scale_ptr, hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
     }
 
-    if constexpr (kHiddenDim != 4096 || !kFuseRmsNorm) {
-      using ThreeWgConfig = PostPreThreeWgConfig<kUsePDL>;
-      constexpr int kMidBatchMin = kHiddenDim == 6144   ? kPostPre6144NonClusterBatchMin
-                                   : kHiddenDim == 3072 ? (kFuseRmsNorm ? 48 : 72)
-                                                        : 149;
-      const int mid_batch_max = kHiddenDim == 3072 ? 4 * get_sm_count() : rows2_batch_min - 1;
-      if (num_batch >= kMidBatchMin && num_batch <= mid_batch_max && weights_aligned32 &&
-          (kHiddenDim == ThreeWgConfig::kHiddenDim || post_gates_aligned)) {
-        constexpr int kMidBatchThreads = 384;
-        cudaLaunchConfig_t mid_batch_cfg{};
-        mid_batch_cfg.gridDim = dim3(num_batch);
-        mid_batch_cfg.blockDim = dim3(kMidBatchThreads);
-        mid_batch_cfg.stream = stream;
+    using ThreeWgConfig = PostPreThreeWgConfig<kUsePDL>;
+    if constexpr (kHiddenDim == ThreeWgConfig::kHiddenDim && !kFuseRmsNorm) {
+      if (num_batch >= 149 && num_batch <= 2 * get_sm_count() && weights_aligned32) {
+        auto kernel = kernels::fuse_ihc_post_pre_warpgroup_pipeline_kernel<ThreeWgConfig>;
+        const cudaError_t setup = set_dynamic_smem_for_current_device<ThreeWgConfig>(kernel);
+        if (setup != cudaSuccess) {
+          return setup;
+        }
+        cudaLaunchConfig_t launch_cfg{};
+        launch_cfg.gridDim = dim3(num_batch);
+        launch_cfg.blockDim = dim3(ThreeWgConfig::kThreadsPerBlock);
+        launch_cfg.dynamicSmemBytes = ThreeWgConfig::kShmSize;
+        launch_cfg.stream = stream;
         cudaLaunchAttribute attr{};
         attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
         attr.val.programmaticStreamSerializationAllowed = 1;
-        mid_batch_cfg.attrs = &attr;
-        mid_batch_cfg.numAttrs = 1;
-
-        if constexpr (kHiddenDim == ThreeWgConfig::kHiddenDim) {
-          static_assert(kMidBatchThreads == ThreeWgConfig::kThreadsPerBlock);
-          auto kernel = kernels::fuse_ihc_post_pre_warpgroup_pipeline_kernel<ThreeWgConfig>;
-          const cudaError_t setup = set_dynamic_smem_for_current_device<ThreeWgConfig>(kernel);
-          if (setup != cudaSuccess) {
-            return setup;
-          }
-          mid_batch_cfg.dynamicSmemBytes = ThreeWgConfig::kShmSize;
-          return cudaLaunchKernelEx(&mid_batch_cfg, kernel, y_ptr, z_ptr, H_post_out_ptr, xa_ptr,
-                                    residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr,
-                                    norm_eps, hc_eps, magnitude);
-        } else {
-          constexpr int kMinBlocksPerSm = kHiddenDim == 6144 ? 1 : 2;
-          using RetainedConfig =
-              PostPreSingleRowConfig<kHiddenDim, kMidBatchThreads, kFuseRmsNorm, kCastBfloatForNorm,
-                                     kUsePDL, true, true, true, kMinBlocksPerSm>;
-          return cudaLaunchKernelEx(
-              &mid_batch_cfg, kernels::fuse_ihc_post_pre_retained_kernel<RetainedConfig>, y_ptr,
-              z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr,
-              hc_base_ptr, num_batch, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
-        }
+        launch_cfg.attrs = &attr;
+        launch_cfg.numAttrs = 1;
+        return cudaLaunchKernelEx(&launch_cfg, kernel, y_ptr, z_ptr, H_post_out_ptr, xa_ptr,
+                                  residual_ptr, H_post_in_ptr, w_ptr, hc_scale_ptr, hc_base_ptr,
+                                  norm_eps, hc_eps, magnitude);
       }
     }
   }
 
-  return launch_post_pre_generic<kHiddenDim, kFuseRmsNorm, kCastBfloatForNorm, kUsePDL>(
+  constexpr int kPairFmaWaves = kHiddenDim == 3072 ? 4 : (kHiddenDim == 6144 ? 2 : 0);
+  return launch_post_pre_generic<kHiddenDim, kFuseRmsNorm, kCastBfloatForNorm, kUsePDL,
+                                 kPairFmaWaves>(
       num_batch, stream, y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr, w_ptr,
       hc_scale_ptr, hc_base_ptr, norm_eps, hc_eps, magnitude, rms_weight_ptr, rms_eps);
 }

@@ -950,7 +950,8 @@ __global__ void __launch_bounds__(Config::kThreadsPerBlock, Config::kMinBlocksPe
 // Host Launch Helpers & Shared Dispatch
 // ============================================================================
 
-template <int kHiddenDim, bool kFuseRmsNorm, bool kCastBfloatForNorm, bool kUsePDL>
+template <int kHiddenDim, bool kFuseRmsNorm, bool kCastBfloatForNorm, bool kUsePDL,
+          int kPairFmaWaves>
 inline cudaError_t launch_post_pre_generic(int num_batch, cudaStream_t stream, __nv_bfloat16* y_ptr,
                                            __nv_bfloat16* z_ptr, float* H_post_out_ptr,
                                            const __nv_bfloat16* xa_ptr,
@@ -966,7 +967,8 @@ inline cudaError_t launch_post_pre_generic(int num_batch, cudaStream_t stream, _
   // Cluster and specialized single-row kernels vectorize the four input gates.
   const bool post_gates_aligned =
       reinterpret_cast<uintptr_t>(H_post_in_ptr) % (kPostPreHCMult * sizeof(float)) == 0;
-  const int rows2_batch_min = 2 * get_sm_count() + 1;
+  const int sm_count = get_sm_count();
+  const int rows2_batch_min = 2 * sm_count + 1;
   const bool weights_aligned32 = (reinterpret_cast<uintptr_t>(w_ptr) & 31) == 0;
 
   cudaLaunchConfig_t launch_cfg{};
@@ -976,6 +978,24 @@ inline cudaError_t launch_post_pre_generic(int num_batch, cudaStream_t stream, _
   if constexpr (kUsePDL) {
     attrs[launch_cfg.numAttrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[launch_cfg.numAttrs++].val.programmaticStreamSerializationAllowed = 1;
+  }
+
+  if constexpr (kPairFmaWaves > 0 && kUsePDL && (!kFuseRmsNorm || kCastBfloatForNorm)) {
+    static_assert(kHiddenDim == 3072 || kHiddenDim == 6144);
+    constexpr int kMinBatch =
+        kHiddenDim == 6144 ? kPostPre6144NonClusterBatchMin : (kFuseRmsNorm ? 48 : 72);
+    if (num_batch >= kMinBatch && num_batch <= kPairFmaWaves * sm_count && weights_aligned32 &&
+        post_gates_aligned) {
+      constexpr int kMinBlocksPerSm = kHiddenDim == 6144 ? 1 : 2;
+      using Config = PostPreSingleRowConfig<kHiddenDim, 384, kFuseRmsNorm, kCastBfloatForNorm,
+                                            kUsePDL, true, true, true, kMinBlocksPerSm>;
+      launch_cfg.gridDim = dim3(num_batch);
+      launch_cfg.blockDim = dim3(Config::kThreadsPerBlock);
+      return cudaLaunchKernelEx(&launch_cfg, kernels::fuse_ihc_post_pre_retained_kernel<Config>,
+                                y_ptr, z_ptr, H_post_out_ptr, xa_ptr, residual_ptr, H_post_in_ptr,
+                                w_ptr, hc_scale_ptr, hc_base_ptr, num_batch, norm_eps, hc_eps,
+                                magnitude, rms_weight_ptr, rms_eps);
+    }
   }
 
   if constexpr (kHiddenDim == 6144) {
