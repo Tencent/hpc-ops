@@ -110,6 +110,10 @@ def test_fuse_ihc_head(num_batch, hidden_dim):
         for num_batch in (1, 7, 128, 512, 513, 545, 16384)
     ]
     + [
+        # One valid row in the last 64-row UMMA tile on SM100/103.
+        (8961, 3072, 0, 0),
+        (8193, 4096, 0, 0),
+        (8193, 6144, 0, 0),
         (47, 3072, 0, 0),
         (48, 3072, 0, 0),
         (71, 3072, 0, 0),
@@ -219,6 +223,32 @@ def make_head_inputs(num_batch, hidden_dim, seed=13):
     hc_scale = torch.rand((1,), dtype=torch.float32, device=dev)
     hc_base = torch.rand((HC_MULT,), dtype=torch.float32, device=dev)
     return x, w, hc_scale, hc_base
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_ihc_input_device():
+    if torch.cuda.get_device_capability(0) != torch.cuda.get_device_capability(1):
+        pytest.skip("iHC requires homogeneous devices")
+    with torch.cuda.device(1):
+        x, w, scale, base = make_pre_inputs(7, 3072)
+        head_args = make_head_inputs(7, 3072)
+        hidden, gates = hpc.fuse_ihc_pre(x, w, scale, base)
+        post_args = (hidden, x, gates)
+        post = hpc.fuse_ihc_post(*post_args)
+        expected = hpc.fuse_ihc_post_pre(*post_args, w, scale, base)
+        head = hpc.fuse_ihc_head(*head_args)
+
+    with torch.cuda.device(0):
+        torch.testing.assert_close(hpc.fuse_ihc_pre(x, w, scale, base), (hidden, gates))
+        torch.testing.assert_close(hpc.fuse_ihc_post(*post_args), post)
+        torch.testing.assert_close(hpc.fuse_ihc_post_pre(*post_args, w, scale, base), expected)
+        torch.testing.assert_close(hpc.fuse_ihc_head(*head_args), head)
+        assert torch.cuda.current_device() == 0
+        with pytest.raises(RuntimeError, match="same CUDA device"):
+            hpc.fuse_ihc_post(hidden, x, gates.to("cuda:0"))
+        with pytest.raises(RuntimeError, match="same CUDA device"):
+            hpc.fuse_ihc_pre(x, w, scale, base, rms_weight=hidden[0].to("cuda:0"))
+        assert torch.cuda.current_device() == 0
 
 
 @pytest.mark.parametrize("num_batch", [1, 7, 16, 128, 512, 4096])

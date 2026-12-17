@@ -79,25 +79,9 @@ __device__ __forceinline__ void ihc_dot_pair(float& acc0, float& acc1,
 // Portable PostPre Kernel Configs
 // ============================================================================
 
-template <int kHiddenDim_, int kClusterX_, bool kFuseRmsNorm_, bool kCastBfloatForNorm_,
-          bool kUsePDL_ = false, int kMinBlocksPerSm_ = 0>
-struct PostPreClusterConfig {
+template <int kHiddenDim>
+struct PostPreAddress {
   static constexpr int kHCMult = kPostPreHCMult;
-  static constexpr int kProjRows = kPostPreProjRows;
-  static constexpr int kHiddenDim = kHiddenDim_;
-  static constexpr int kClusterX = kClusterX_;
-  static constexpr int kElementsPerThread = kPostPreElementsPerThread;
-  static constexpr int kHiddenPerBlock = kHiddenDim / kClusterX;
-  static constexpr int kThreadsPerBlock = kHiddenPerBlock / kElementsPerThread;
-  static constexpr int kWarpsPerBlock = kThreadsPerBlock / 32;
-  static constexpr int kMinBlocksPerSm = kMinBlocksPerSm_;
-  static constexpr bool kFuseRmsNorm = kFuseRmsNorm_;
-  static constexpr bool kCastBfloatForNorm = kCastBfloatForNorm_;
-  static constexpr bool kUsePDL = kUsePDL_;
-
-  static_assert(kHiddenDim % (kClusterX * kElementsPerThread) == 0 && kThreadsPerBlock % 32 == 0,
-                "shards must contain whole warps");
-  static_assert(kClusterX <= 8, "use a portable cluster size");
 
   template <typename T>
   __device__ __forceinline__ static T* row_ptr(T* base, int irow, int icol) {
@@ -113,11 +97,30 @@ struct PostPreClusterConfig {
   }
 };
 
+template <int kHiddenDim_, int kClusterX_, bool kFuseRmsNorm_, bool kCastBfloatForNorm_,
+          bool kUsePDL_ = false, int kMinBlocksPerSm_ = 0>
+struct PostPreClusterConfig : PostPreAddress<kHiddenDim_> {
+  static constexpr int kProjRows = kPostPreProjRows;
+  static constexpr int kHiddenDim = kHiddenDim_;
+  static constexpr int kClusterX = kClusterX_;
+  static constexpr int kElementsPerThread = kPostPreElementsPerThread;
+  static constexpr int kHiddenPerBlock = kHiddenDim / kClusterX;
+  static constexpr int kThreadsPerBlock = kHiddenPerBlock / kElementsPerThread;
+  static constexpr int kWarpsPerBlock = kThreadsPerBlock / 32;
+  static constexpr int kMinBlocksPerSm = kMinBlocksPerSm_;
+  static constexpr bool kFuseRmsNorm = kFuseRmsNorm_;
+  static constexpr bool kCastBfloatForNorm = kCastBfloatForNorm_;
+  static constexpr bool kUsePDL = kUsePDL_;
+
+  static_assert(kHiddenDim % (kClusterX * kElementsPerThread) == 0 && kThreadsPerBlock % 32 == 0,
+                "shards must contain whole warps");
+  static_assert(kClusterX <= 8, "use a portable cluster size");
+};
+
 template <int kHiddenDim_, int kThreadsPerBlock_, bool kFuseRmsNorm_, bool kCastBfloatForNorm_,
           bool kUsePDL_ = false, bool kWeightsAligned32_ = false, bool kUsePairFma_ = false,
           bool kRetainPostOutput_ = true, int kMinBlocksPerSm_ = 0>
-struct PostPreSingleRowConfig {
-  static constexpr int kHCMult = kPostPreHCMult;
+struct PostPreSingleRowConfig : PostPreAddress<kHiddenDim_> {
   static constexpr int kProjRows = kPostPreProjRows;
   static constexpr int kHiddenDim = kHiddenDim_;
   static constexpr int kThreadsPerBlock = kThreadsPerBlock_;
@@ -135,27 +138,13 @@ struct PostPreSingleRowConfig {
   static_assert(kThreadsPerBlock % 32 == 0 &&
                     kHiddenDim % (kThreadsPerBlock * kElementsPerThread) == 0,
                 "whole warps and complete column tiles");
-
-  template <typename T>
-  __device__ __forceinline__ static T* row_ptr(T* base, int irow, int icol) {
-    return base + static_cast<int64_t>(irow) * kHiddenDim + icol;
-  }
-  template <typename T>
-  __device__ __forceinline__ static T* channel_ptr(T* base, int irow, int ichannel, int icol) {
-    return base + static_cast<int64_t>(irow) * kHCMult * kHiddenDim + ichannel * kHiddenDim + icol;
-  }
-  template <typename T>
-  __device__ __forceinline__ static T* weight_ptr(T* base, int iproj, int ichannel, int icol) {
-    return base + static_cast<int64_t>(iproj) * kHCMult * kHiddenDim + ichannel * kHiddenDim + icol;
-  }
 };
 
 template <int kHiddenDim_, int kRowsPerBlock_, int kThreadsPerBlock_, int kEpilogueThreadsPerRow_,
           bool kFuseRmsNorm_, bool kCastBfloatForNorm_, bool kUsePDL_ = false,
           bool kWeightsAligned32_ = false, bool kSharedPost_ = false, bool kSm90RowsMode_ = false,
           int kMinBlocksPerSm_ = 0>
-struct PostPreRowsConfig {
-  static constexpr int kHCMult = kPostPreHCMult;
+struct PostPreRowsConfig : PostPreAddress<kHiddenDim_> {
   static constexpr int kProjRows = kPostPreProjRows;
   static constexpr int kHiddenDim = kHiddenDim_;
   static constexpr int kRowsPerBlock = kRowsPerBlock_;
@@ -187,19 +176,6 @@ struct PostPreRowsConfig {
                 "each row group must contain whole warps");
   static_assert(kHiddenDim % (kEpilogueThreadsPerRow * kElementsPerThread) == 0,
                 "row span must divide hidden size");
-
-  template <typename T>
-  __device__ __forceinline__ static T* row_ptr(T* base, int irow, int icol) {
-    return base + static_cast<int64_t>(irow) * kHiddenDim + icol;
-  }
-  template <typename T>
-  __device__ __forceinline__ static T* channel_ptr(T* base, int irow, int ichannel, int icol) {
-    return base + static_cast<int64_t>(irow) * kHCMult * kHiddenDim + ichannel * kHiddenDim + icol;
-  }
-  template <typename T>
-  __device__ __forceinline__ static T* weight_ptr(T* base, int iproj, int ichannel, int icol) {
-    return base + static_cast<int64_t>(iproj) * kHCMult * kHiddenDim + ichannel * kHiddenDim + icol;
-  }
 };
 
 namespace kernels {

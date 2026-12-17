@@ -2,6 +2,7 @@
 // Copyright 2026, The FlagOS Contributors.
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime_api.h>
 #include <torch/all.h>
 #include <torch/library.h>
@@ -10,6 +11,8 @@
 
 #include "src/iHC/iHC.h"
 #include "src/utils/utils.h"
+
+#define HPC_IHC_ARCHS (90, 100, 103, 120)
 
 namespace hpc {
 namespace iHC {
@@ -26,7 +29,6 @@ std::tuple<torch::Tensor, torch::Tensor> fuse_ihc_pre_entry(
     std::optional<torch::Tensor> rms_weight, double rms_eps, bool cast_bfloat_for_norm,
     int64_t splitk_mode) {
   const auto mode = parse_splitk_mode(splitk_mode);
-  auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
 
   TORCH_CHECK(x.is_contiguous(), "x tensor must be contiguous");
   TORCH_CHECK(w.is_contiguous(), "w tensor must be contiguous");
@@ -34,9 +36,12 @@ std::tuple<torch::Tensor, torch::Tensor> fuse_ihc_pre_entry(
   TORCH_CHECK(hc_base.is_contiguous(), "hc_base tensor must be contiguous");
 
   TORCH_CHECK(x.device().is_cuda(), "x tensor's device must be cuda");
-  TORCH_CHECK(w.device().is_cuda(), "w tensor's device must be cuda");
-  TORCH_CHECK(hc_scale.device().is_cuda(), "hc_scale tensor's device must be cuda");
-  TORCH_CHECK(hc_base.device().is_cuda(), "hc_base tensor's device must be cuda");
+  TORCH_CHECK(
+      w.device() == x.device() && hc_scale.device() == x.device() && hc_base.device() == x.device(),
+      "all inputs must be on the same CUDA device");
+
+  const c10::cuda::CUDAGuard device_guard(x.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
 
   TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "x tensor data type must be bfloat16");
   TORCH_CHECK(w.scalar_type() == torch::kFloat32, "w tensor data type must be float32");
@@ -66,7 +71,7 @@ std::tuple<torch::Tensor, torch::Tensor> fuse_ihc_pre_entry(
   if (rms_weight.has_value()) {
     const auto &g = rms_weight.value();
     TORCH_CHECK(g.is_contiguous(), "rms_weight tensor must be contiguous");
-    TORCH_CHECK(g.device().is_cuda(), "rms_weight tensor's device must be cuda");
+    TORCH_CHECK(g.device() == x.device(), "rms_weight must be on the same CUDA device");
     TORCH_CHECK(g.scalar_type() == torch::kBFloat16,
                 "rms_weight tensor data type must be bfloat16");
     TORCH_CHECK(g.dim() == 1 && g.size(0) == hidden_dim,
@@ -93,7 +98,7 @@ std::tuple<torch::Tensor, torch::Tensor> fuse_ihc_pre_entry(
               "(num_batch=",
               num_batch, ", hidden_dim=", hidden_dim, ", fuse_rms_norm=", fuse_rms_norm, ")");
   cudaError_t status = cudaSuccess;
-  HPC_ARCH_DISPATCH_ANY("fuse_ihc_pre", (90, 100, 103, 120), {
+  HPC_ARCH_DISPATCH_ANY("fuse_ihc_pre", HPC_IHC_ARCHS, {
     if (scratch_floats != 0) {
       torch::Tensor scratch =
           torch::empty({static_cast<int64_t>(scratch_floats)}, options.dtype(torch::kFloat32));
@@ -119,12 +124,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_ihc_post_pre_entry(
     const torch::Tensor &w, const torch::Tensor &hc_scale, const torch::Tensor &hc_base,
     double norm_eps, double hc_eps, double magnitude, std::optional<torch::Tensor> rms_weight,
     double rms_eps, bool cast_bfloat_for_norm) {
-  auto stream = at::cuda::getCurrentCUDAStream(xa.get_device());
+  TORCH_CHECK(xa.is_cuda(), "xa tensor's device must be cuda");
 
   for (const auto *t : {&xa, &residual, &H_post_in, &w, &hc_scale, &hc_base}) {
     TORCH_CHECK(t->is_contiguous(), "all input tensors must be contiguous");
-    TORCH_CHECK(t->device().is_cuda(), "all input tensors' device must be cuda");
+    TORCH_CHECK(t->device() == xa.device(), "all inputs must be on the same CUDA device");
   }
+  const c10::cuda::CUDAGuard device_guard(xa.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+
   TORCH_CHECK(xa.scalar_type() == torch::kBFloat16, "xa tensor data type must be bfloat16");
   TORCH_CHECK(residual.scalar_type() == torch::kBFloat16,
               "residual tensor data type must be bfloat16");
@@ -163,7 +171,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_ihc_post_pre_entry(
   if (rms_weight.has_value()) {
     const auto &g = rms_weight.value();
     TORCH_CHECK(g.is_contiguous(), "rms_weight tensor must be contiguous");
-    TORCH_CHECK(g.device().is_cuda(), "rms_weight tensor's device must be cuda");
+    TORCH_CHECK(g.device() == xa.device(), "rms_weight must be on the same CUDA device");
     TORCH_CHECK(g.scalar_type() == torch::kBFloat16,
                 "rms_weight tensor data type must be bfloat16");
     TORCH_CHECK(g.dim() == 1 && g.size(0) == hidden_dim,
@@ -178,7 +186,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_ihc_post_pre_entry(
 
   cudaError_t status = cudaSuccess;
   HPC_ARCH_DISPATCH_ANY(
-      "fuse_ihc_post_pre", (90, 100, 103, 120),
+      "fuse_ihc_post_pre", HPC_IHC_ARCHS,
       status = fuse_ihc_post_pre_async(
           reinterpret_cast<__nv_bfloat16 *>(y.mutable_data_ptr()),
           reinterpret_cast<__nv_bfloat16 *>(z.mutable_data_ptr()),
@@ -198,15 +206,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_ihc_post_pre_entry(
 
 torch::Tensor fuse_ihc_post_entry(const torch::Tensor &x, const torch::Tensor &residual,
                                   const torch::Tensor &H_post) {
-  auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
-
   TORCH_CHECK(x.is_contiguous(), "x tensor must be contiguous");
   TORCH_CHECK(residual.is_contiguous(), "residual tensor must be contiguous");
   TORCH_CHECK(H_post.is_contiguous(), "H_post tensor must be contiguous");
 
   TORCH_CHECK(x.device().is_cuda(), "x tensor's device must be cuda");
-  TORCH_CHECK(residual.device().is_cuda(), "residual tensor's device must be cuda");
-  TORCH_CHECK(H_post.device().is_cuda(), "H_post tensor's device must be cuda");
+  TORCH_CHECK(residual.device() == x.device() && H_post.device() == x.device(),
+              "all inputs must be on the same CUDA device");
+
+  const c10::cuda::CUDAGuard device_guard(x.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
 
   TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "x tensor data type must be bfloat16");
   TORCH_CHECK(residual.scalar_type() == torch::kBFloat16,
@@ -238,7 +247,7 @@ torch::Tensor fuse_ihc_post_entry(const torch::Tensor &x, const torch::Tensor &r
   auto *output_ptr = reinterpret_cast<__nv_bfloat16 *>(output.mutable_data_ptr());
 
   cudaError_t status = cudaSuccess;
-  HPC_ARCH_DISPATCH_ANY("fuse_ihc_post", (90, 100, 103, 120),
+  HPC_ARCH_DISPATCH_ANY("fuse_ihc_post", HPC_IHC_ARCHS,
                         status = fuse_ihc_post_async(output_ptr, x_ptr, residual_ptr, H_post_ptr,
                                                      num_batch, hc_mult, hidden_dim, stream));
   TORCH_CHECK(status == cudaSuccess,
@@ -253,7 +262,6 @@ torch::Tensor fuse_ihc_head_entry(const torch::Tensor &x, const torch::Tensor &w
                                   std::optional<torch::Tensor> rms_weight, double rms_eps,
                                   bool cast_bfloat_for_norm, int64_t splitk_mode) {
   const auto mode = parse_splitk_mode(splitk_mode);
-  auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
 
   TORCH_CHECK(x.is_contiguous(), "x tensor must be contiguous");
   TORCH_CHECK(w.is_contiguous(), "w tensor must be contiguous");
@@ -261,9 +269,12 @@ torch::Tensor fuse_ihc_head_entry(const torch::Tensor &x, const torch::Tensor &w
   TORCH_CHECK(hc_base.is_contiguous(), "hc_base tensor must be contiguous");
 
   TORCH_CHECK(x.device().is_cuda(), "x tensor's device must be cuda");
-  TORCH_CHECK(w.device().is_cuda(), "w tensor's device must be cuda");
-  TORCH_CHECK(hc_scale.device().is_cuda(), "hc_scale tensor's device must be cuda");
-  TORCH_CHECK(hc_base.device().is_cuda(), "hc_base tensor's device must be cuda");
+  TORCH_CHECK(
+      w.device() == x.device() && hc_scale.device() == x.device() && hc_base.device() == x.device(),
+      "all inputs must be on the same CUDA device");
+
+  const c10::cuda::CUDAGuard device_guard(x.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
 
   TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "x tensor data type must be bfloat16");
   TORCH_CHECK(w.scalar_type() == torch::kFloat32, "w tensor data type must be float32");
@@ -293,7 +304,7 @@ torch::Tensor fuse_ihc_head_entry(const torch::Tensor &x, const torch::Tensor &w
   if (rms_weight.has_value()) {
     const auto &g = rms_weight.value();
     TORCH_CHECK(g.is_contiguous(), "rms_weight tensor must be contiguous");
-    TORCH_CHECK(g.device().is_cuda(), "rms_weight tensor's device must be cuda");
+    TORCH_CHECK(g.device() == x.device(), "rms_weight must be on the same CUDA device");
     TORCH_CHECK(g.scalar_type() == torch::kBFloat16,
                 "rms_weight tensor data type must be bfloat16");
     TORCH_CHECK(g.dim() == 1 && g.size(0) == hidden_dim,
@@ -318,7 +329,7 @@ torch::Tensor fuse_ihc_head_entry(const torch::Tensor &x, const torch::Tensor &w
               "(num_batch=",
               num_batch, ", hidden_dim=", hidden_dim, ", fuse_rms_norm=", fuse_rms_norm, ")");
   cudaError_t status = cudaSuccess;
-  HPC_ARCH_DISPATCH_ANY("fuse_ihc_head", (90, 100, 103, 120), {
+  HPC_ARCH_DISPATCH_ANY("fuse_ihc_head", HPC_IHC_ARCHS, {
     if (scratch_floats != 0) {
       torch::Tensor scratch =
           torch::empty({static_cast<int64_t>(scratch_floats)}, options.dtype(torch::kFloat32));

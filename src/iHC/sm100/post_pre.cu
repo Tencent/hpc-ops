@@ -722,7 +722,7 @@ __global__ void __launch_bounds__(Config::kThreadsPerBlock, Config::kMinBlocksPe
 // ============================================================================
 
 // Raise a kernel's dynamic-smem cap once per (kernel instantiation, CUDA device).
-template <size_t kShmSize, typename KernelT>
+template <typename Config, typename KernelT>
 static cudaError_t set_dynamic_smem_for_current_device(KernelT kernel) {
   int device = 0;
   cudaError_t err = cudaGetDevice(&device);
@@ -735,13 +735,15 @@ static cudaError_t set_dynamic_smem_for_current_device(KernelT kernel) {
     if ((configured_mask.load(std::memory_order_acquire) & bit) != 0) {
       return cudaSuccess;
     }
-    err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShmSize);
+    err =
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
     if (err == cudaSuccess) {
       configured_mask.fetch_or(bit, std::memory_order_release);
     }
     return err;
   }
-  return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShmSize);
+  return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              Config::kShmSize);
 }
 
 template <typename Config>
@@ -754,7 +756,7 @@ static cudaError_t launch_umma_post_pre_kernel(int num_batch, cudaStream_t strea
                                                float norm_eps, float hc_eps, float magnitude,
                                                const __nv_bfloat16* rms_weight_ptr, float rms_eps) {
   auto kernel = kernels::fuse_ihc_post_pre_umma_kernel<Config>;
-  const cudaError_t setup = set_dynamic_smem_for_current_device<Config::kShmSize>(kernel);
+  const cudaError_t setup = set_dynamic_smem_for_current_device<Config>(kernel);
   if (setup != cudaSuccess) {
     return setup;
   }
@@ -825,8 +827,7 @@ cudaError_t launch_post_pre_arch(int num_batch, cudaStream_t stream, __nv_bfloat
         if constexpr (kHiddenDim == ThreeWgConfig::kHiddenDim) {
           static_assert(kMidBatchThreads == ThreeWgConfig::kThreadsPerBlock);
           auto kernel = kernels::fuse_ihc_post_pre_warpgroup_pipeline_kernel<ThreeWgConfig>;
-          const cudaError_t setup =
-              set_dynamic_smem_for_current_device<ThreeWgConfig::kShmSize>(kernel);
+          const cudaError_t setup = set_dynamic_smem_for_current_device<ThreeWgConfig>(kernel);
           if (setup != cudaSuccess) {
             return setup;
           }
