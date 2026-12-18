@@ -12,7 +12,7 @@ self-contained: it spawns its own processes and bootstraps both the hpc
 multicast communicator and a NCCL process group, so it runs like a test (no
 torchrun needed). Timing uses CUDA-graph replay by default, which measures pure
 device time; pass ``--no-graph`` for eager timing (includes host dispatch).
-The fused kernels currently support hidden sizes 4096, 5120, and 7168.
+The fused kernels support ``hidden`` divisible by 8 and ``--dtype bf16`` or ``fp16``.
 
 Example:
 
@@ -48,12 +48,15 @@ except Exception as e:  # pragma: no cover
 
 NUM_LAMPORT_BUFFERS = 3
 SEED = 10001
-SUPPORTED_HIDDEN_SIZES = (4096, 5120, 7168)
+DTYPE_MAP = {
+    "bf16": torch.bfloat16,
+    "fp16": torch.float16,
+}
 
 
 def rmsnorm(x, w, eps):
     mean_square = x.float().pow(2).mean(-1, keepdim=True)
-    return (x.float() * torch.rsqrt(mean_square + eps)).to(torch.bfloat16) * w.reshape(1, -1)
+    return (x.float() * torch.rsqrt(mean_square + eps)).to(x.dtype) * w.reshape(1, -1)
 
 
 def ref_allreduce_rmsnorm(input_list, residual, weight, eps):
@@ -190,15 +193,15 @@ def check(name, got, ref, rank, atol=1e-1, rtol=1e-1):
 # hpc_ops_ht: two-shot fuse_allreduce_rmsnorm_high_throughput over NVLink multicast
 # ---------------------------------------------------------------------------
 class HpcOpsHighThroughput:
-    def __init__(self, comm, ws, rank, N, H, num_max_blocks, eps, device):
+    def __init__(self, comm, ws, rank, N, H, dtype, num_max_blocks, eps, device):
         self.ws, self.rank, self.num_max_blocks, self.eps = ws, rank, num_max_blocks, eps
         N_pad = (N + ws - 1) // ws * ws
         self.N, self.N_pad = N, N_pad
-        self.in_x, self.in_hdl = hpc.empty_multimem(comm, [N_pad, H], dtype=torch.bfloat16, device=device)
-        self.out_x, self.out_hdl = hpc.empty_multimem(comm, [N_pad, H], dtype=torch.bfloat16, device=device)
-        self.residual = torch.empty((N_pad, H), dtype=torch.bfloat16, device=device)
-        self.weight = torch.empty((H,), dtype=torch.bfloat16, device=device)
-        self.out_residual = torch.empty((N_pad, H), dtype=torch.bfloat16, device=device)
+        self.in_x, self.in_hdl = hpc.empty_multimem(comm, [N_pad, H], dtype=dtype, device=device)
+        self.out_x, self.out_hdl = hpc.empty_multimem(comm, [N_pad, H], dtype=dtype, device=device)
+        self.residual = torch.empty((N_pad, H), dtype=dtype, device=device)
+        self.weight = torch.empty((H,), dtype=dtype, device=device)
+        self.out_residual = torch.empty((N_pad, H), dtype=dtype, device=device)
         self.start = N_pad // ws * rank
         self.end = N_pad // ws * (rank + 1)
         self.offset = self.start * H * self.in_x.element_size()
@@ -213,7 +216,9 @@ class HpcOpsHighThroughput:
         s, e, off = self.start, self.end, self.offset
         hpc.fuse_allreduce_rmsnorm_high_throughput(
             self.in_x[s:e, :],
-            self.in_hdl.get_multimem_buff(self.in_x[s:e, :].shape, dtype=self.in_x.dtype, storage_offset=off),
+            self.in_hdl.get_multimem_buff(
+                self.in_x[s:e, :].shape, dtype=self.in_x.dtype, storage_offset=off
+            ),
             self.residual[s:e, :],
             self.weight,
             self.eps,
@@ -222,7 +227,9 @@ class HpcOpsHighThroughput:
             self.ws,
             self.num_max_blocks,
             self.out_x[s:e, :],
-            self.out_hdl.get_multimem_buff(self.out_x[s:e, :].shape, dtype=self.out_x.dtype, storage_offset=off),
+            self.out_hdl.get_multimem_buff(
+                self.out_x[s:e, :].shape, dtype=self.out_x.dtype, storage_offset=off
+            ),
             self.out_residual[s:e, :],
         )
 
@@ -235,24 +242,26 @@ class HpcOpsHighThroughput:
 # hpc_ops_ll: two-shot fuse_allreduce_rmsnorm_low_latency over NVLink multicast
 # ---------------------------------------------------------------------------
 class HpcOpsLowLatency:
-    def __init__(self, comm, ws, rank, N, H, num_max_blocks, eps, device):
+    def __init__(self, comm, ws, rank, N, H, dtype, num_max_blocks, eps, device):
         self.ws, self.rank, self.num_max_blocks, self.eps = ws, rank, num_max_blocks, eps
         N_pad = (N + ws - 1) // ws * ws
         self.N, self.N_pad = N, N_pad
         M_pad = 2 * math.ceil(N / ws) * ws * NUM_LAMPORT_BUFFERS
-        self.multinode_x, self.hdl = hpc.empty_multimem(comm, [M_pad, H], dtype=torch.bfloat16, device=device)
+        self.multinode_x, self.hdl = hpc.empty_multimem(
+            comm, [M_pad, H], dtype=dtype, device=device
+        )
         self.multinode_x.view(torch.uint32).fill_(0x80000000)
-        self.multicast_x = self.hdl.get_multimem_buff([M_pad, H], dtype=torch.bfloat16)
+        self.multicast_x = self.hdl.get_multimem_buff([M_pad, H], dtype=dtype)
         self.data_buffer_ptrs = self.hdl.data_buffer_ptrs_dev
 
-        ws_bytes = M_pad * H * 2
+        ws_bytes = M_pad * H * torch.empty((), dtype=dtype).element_size()
         lamport_bytes = math.floor(ws_bytes / NUM_LAMPORT_BUFFERS) // 16 * 16
         self.buffer_flags = torch.tensor(
             [0, 2, lamport_bytes, 0, 0, 0, 0, 0, 0], dtype=torch.uint32, device=device
         )
-        self.input = torch.empty((N_pad, H), dtype=torch.bfloat16, device=device)
-        self.residual = torch.empty((N_pad, H), dtype=torch.bfloat16, device=device)
-        self.weight = torch.empty((H,), dtype=torch.bfloat16, device=device)
+        self.input = torch.empty((N_pad, H), dtype=dtype, device=device)
+        self.residual = torch.empty((N_pad, H), dtype=dtype, device=device)
+        self.weight = torch.empty((H,), dtype=dtype, device=device)
         self.output = torch.empty_like(self.input)
         self.out_residual = torch.empty_like(self.residual)
 
@@ -288,13 +297,13 @@ class HpcOpsLowLatency:
 # nccl baseline: NCCL all_reduce + flashinfer fused_add_rmsnorm (separate)
 # ---------------------------------------------------------------------------
 class NcclRunner:
-    def __init__(self, ws, rank, N, H, num_max_blocks, eps, device):
+    def __init__(self, ws, rank, N, H, dtype, num_max_blocks, eps, device):
         self.eps = eps
         N_pad = (N + ws - 1) // ws * ws
         self.N = N
-        self.buf = torch.empty((N_pad, H), dtype=torch.bfloat16, device=device)
-        self.residual = torch.empty((N_pad, H), dtype=torch.bfloat16, device=device)
-        self.weight = torch.empty((H,), dtype=torch.bfloat16, device=device)
+        self.buf = torch.empty((N_pad, H), dtype=dtype, device=device)
+        self.residual = torch.empty((N_pad, H), dtype=dtype, device=device)
+        self.weight = torch.empty((H,), dtype=dtype, device=device)
 
     def load(self, input_rank, residual, weight):
         self.buf.copy_(input_rank)
@@ -315,7 +324,7 @@ class NcclRunner:
 #   backend="mnnvl" : two kernels (allreduce + rmsnorm) with PDL overlap
 # ---------------------------------------------------------------------------
 class FlashInferRunner:
-    def __init__(self, ws, rank, N, H, num_max_blocks, eps, device, backend="trtllm"):
+    def __init__(self, ws, rank, N, H, dtype, num_max_blocks, eps, device, backend="trtllm"):
         self.eps = eps
         self.backend = backend
         N_pad = (N + ws - 1) // ws * ws
@@ -332,7 +341,7 @@ class FlashInferRunner:
             rank=rank,
             max_token_num=N_pad,
             hidden_dim=H,
-            dtype=torch.bfloat16,
+            dtype=dtype,
         )
         if backend == "mnnvl":
             # mnnvl exchanges multicast handles over a comm backend (defaults to
@@ -342,9 +351,9 @@ class FlashInferRunner:
             ws_kwargs["comm_backend"] = TorchDistBackend(group=None)
             ws_kwargs["gpus_per_node"] = ws
         self.workspace = fi_comm.create_allreduce_fusion_workspace(**ws_kwargs)
-        self.input = torch.empty((N_pad, H), dtype=torch.bfloat16, device=device)
-        self.residual = torch.empty((N_pad, H), dtype=torch.bfloat16, device=device)
-        self.weight = torch.empty((H,), dtype=torch.bfloat16, device=device)
+        self.input = torch.empty((N_pad, H), dtype=dtype, device=device)
+        self.residual = torch.empty((N_pad, H), dtype=dtype, device=device)
+        self.weight = torch.empty((H,), dtype=dtype, device=device)
         self.norm_out = torch.empty_like(self.input)
         self.residual_out = torch.empty_like(self.residual)
 
@@ -377,11 +386,13 @@ class FlashInferRunner:
         torch.cuda.empty_cache()
 
 
-def format_table(hidden, rows, fi_backend):
+def format_table(hidden, dtype_name, rows, fi_backend):
     W = 80
     fi_col = f"fi_{fi_backend}"
     lines = ["", "=" * W]
-    lines.append(f"Fused AllReduce + Residual + RMSNorm  |  world_size=8  hidden={hidden}  dtype=bfloat16")
+    lines.append(
+        f"Fused AllReduce + Residual + RMSNorm  |  world_size=8  hidden={hidden}  dtype={dtype_name}"
+    )
     lines.append("latency in us (lower is better)")
     lines.append("-" * W)
     lines.append(
@@ -405,9 +416,7 @@ def format_table(hidden, rows, fi_backend):
         base_vals = [x for x in (nc, fi) if x]
         best = (min(base_vals) / min(hpc_vals)) if (hpc_vals and base_vals) else None
         best_str = f"{best:8.2f}x" if best else f"{'n/a':>9}"
-        lines.append(
-            f"{r['token']:>7} | {f(ht)} | {f(ll)} | {f(nc, 10)} | {f(fi)} | {best_str}"
-        )
+        lines.append(f"{r['token']:>7} | {f(ht)} | {f(ll)} | {f(nc, 10)} | {f(fi)} | {best_str}")
     lines.append("=" * W)
     lines.append(
         f"hpc/best = min(nccl, {fi_col}) / min(hpc_ops_ht, hpc_ops_ll)  "
@@ -440,7 +449,7 @@ def timing_name(timing):
     return timing
 
 
-def write_csv(path, rows, hidden, fi_backend, timing):
+def write_csv(path, rows, hidden, dtype_name, fi_backend, timing):
     if not path:
         return
     fieldnames = [
@@ -466,7 +475,7 @@ def write_csv(path, rows, hidden, fi_backend, timing):
                 {
                     "tokens": row["token"],
                     "hidden": hidden,
-                    "dtype": "bfloat16",
+                    "dtype": dtype_name,
                     "world_size": 8,
                     "timing": timing_name(timing),
                     "fi_backend": fi_backend,
@@ -481,7 +490,7 @@ def write_csv(path, rows, hidden, fi_backend, timing):
             )
 
 
-def write_jsonl(path, rows, hidden, fi_backend, timing):
+def write_jsonl(path, rows, hidden, dtype_name, fi_backend, timing):
     if not path:
         return
     with Path(path).open("w") as f:
@@ -489,7 +498,7 @@ def write_jsonl(path, rows, hidden, fi_backend, timing):
             item = {
                 "tokens": row["token"],
                 "hidden": hidden,
-                "dtype": "bfloat16",
+                "dtype": dtype_name,
                 "world_size": 8,
                 "timing": timing_name(timing),
                 "fi_backend": fi_backend,
@@ -504,7 +513,27 @@ def write_jsonl(path, rows, hidden, fi_backend, timing):
             f.write(json.dumps(item) + "\n")
 
 
-def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, iters, rounds, do_check, skip, fi_backend, use_graph, csv_path, jsonl_path, profile):
+def run_task(
+    rank,
+    world_size,
+    master_port,
+    tokens,
+    H,
+    dtype_key,
+    num_max_blocks,
+    warmup,
+    iters,
+    rounds,
+    do_check,
+    skip,
+    fi_backend,
+    use_graph,
+    csv_path,
+    jsonl_path,
+    profile,
+):
+    dtype = DTYPE_MAP[dtype_key]
+    dtype_name = str(dtype).removeprefix("torch.")
     device = torch.device("cuda", rank)
     torch.cuda.set_device(rank)
     torch.set_default_device(device)
@@ -520,7 +549,7 @@ def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, i
         print(f"[warn] flashinfer unavailable, skipping it: {_FI_ERR}")
 
     # warm up NCCL channels so the first config isn't polluted by lazy setup
-    _w = torch.ones(8192, device=device, dtype=torch.bfloat16)
+    _w = torch.ones(8192, device=device, dtype=dtype)
     for _ in range(10):
         dist.all_reduce(_w)
     torch.cuda.synchronize()
@@ -546,10 +575,10 @@ def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, i
         N_pad = (N + world_size - 1) // world_size * world_size
         torch.manual_seed(SEED)
         input_list = [
-            torch.randn((N_pad, H), dtype=torch.bfloat16, device=device) for _ in range(world_size)
+            torch.randn((N_pad, H), dtype=dtype, device=device) for _ in range(world_size)
         ]
-        residual = torch.randn((N_pad, H), dtype=torch.bfloat16, device=device)
-        weight = torch.randn((H,), dtype=torch.bfloat16, device=device)
+        residual = torch.randn((N_pad, H), dtype=dtype, device=device)
+        weight = torch.randn((H,), dtype=dtype, device=device)
         _, ref_norm = ref_allreduce_rmsnorm(
             [x[:N, :] for x in input_list], residual[:N, :], weight, eps
         )
@@ -557,12 +586,18 @@ def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, i
 
     def make_runner(key, N):
         if key == "hpc_ops_ht":
-            return HpcOpsHighThroughput(comm, world_size, rank, N, H, num_max_blocks, eps, device)
+            return HpcOpsHighThroughput(
+                comm, world_size, rank, N, H, dtype, num_max_blocks, eps, device
+            )
         if key == "hpc_ops_ll":
-            return HpcOpsLowLatency(comm, world_size, rank, N, H, num_max_blocks, eps, device)
+            return HpcOpsLowLatency(
+                comm, world_size, rank, N, H, dtype, num_max_blocks, eps, device
+            )
         if key == "nccl":
-            return NcclRunner(world_size, rank, N, H, num_max_blocks, eps, device)
-        return FlashInferRunner(world_size, rank, N, H, num_max_blocks, eps, device, backend=fi_backend)
+            return NcclRunner(world_size, rank, N, H, dtype, num_max_blocks, eps, device)
+        return FlashInferRunner(
+            world_size, rank, N, H, dtype, num_max_blocks, eps, device, backend=fi_backend
+        )
 
     def check_runner(key, r, N, ref_norm):
         if key == "hpc_ops_ht":
@@ -616,7 +651,10 @@ def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, i
                 err = repr(exc)
             if not all_ranks_ok(ok):
                 if rank == 0:
-                    print(f"  tokens={N}: skip {key} setup failed: {err or 'see peer rank'}", flush=True)
+                    print(
+                        f"  tokens={N}: skip {key} setup failed: {err or 'see peer rank'}",
+                        flush=True,
+                    )
                 method_failed = True
                 if r is not None:
                     try:
@@ -641,7 +679,10 @@ def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, i
                     err = repr(exc)
                 if not all_ranks_ok(ok):
                     if rank == 0:
-                        print(f"  tokens={N}: skip {key} check failed: {err or 'see peer rank'}", flush=True)
+                        print(
+                            f"  tokens={N}: skip {key} check failed: {err or 'see peer rank'}",
+                            flush=True,
+                        )
                     method_failed = True
                     try:
                         r.free()
@@ -669,7 +710,10 @@ def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, i
                 err = repr(exc)
             if not all_ranks_ok(ok):
                 if rank == 0:
-                    print(f"  tokens={N}: skip {key} benchmark failed: {err or 'see peer rank'}", flush=True)
+                    print(
+                        f"  tokens={N}: skip {key} benchmark failed: {err or 'see peer rank'}",
+                        flush=True,
+                    )
                 method_failed = True
                 try:
                     r.free()
@@ -696,9 +740,9 @@ def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, i
 
     if rank == 0:
         rows = enrich_rows([results[N] for N in tokens])
-        print(format_table(H, rows, fi_backend))
-        write_csv(csv_path, rows, H, fi_backend, use_graph)
-        write_jsonl(jsonl_path, rows, H, fi_backend, use_graph)
+        print(format_table(H, dtype_name, rows, fi_backend))
+        write_csv(csv_path, rows, H, dtype_name, fi_backend, use_graph)
+        write_jsonl(jsonl_path, rows, H, dtype_name, fi_backend, use_graph)
 
     if profile:
         dist.barrier()
@@ -711,8 +755,11 @@ def run_task(rank, world_size, master_port, tokens, H, num_max_blocks, warmup, i
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--hidden", type=int, default=7168)
+    parser.add_argument("--dtype", choices=list(DTYPE_MAP.keys()), default="bf16")
     parser.add_argument(
-        "--tokens", type=int, nargs="+",
+        "--tokens",
+        type=int,
+        nargs="+",
         default=[8, 32, 128, 512, 4096, 8192, 16384, 32768],
     )
     parser.add_argument("--num-max-blocks", type=int, default=78)
@@ -727,18 +774,24 @@ def main():
     parser.add_argument("--master-port", type=int, default=29570)
     parser.add_argument("--no-check", action="store_true")
     parser.add_argument(
-        "--skip", nargs="*", default=[],
+        "--skip",
+        nargs="*",
+        default=[],
         choices=["hpc_ops_ht", "hpc_ops_ll", "nccl", "flashinfer"],
     )
     parser.add_argument(
-        "--fi-backend", default="mnnvl", choices=["mnnvl", "trtllm"],
+        "--fi-backend",
+        default="mnnvl",
+        choices=["mnnvl", "trtllm"],
         help="flashinfer backend: mnnvl (two-kernel two-shot with PDL overlap) "
-             "or trtllm (single fused kernel).",
+        "or trtllm (single fused kernel).",
     )
     parser.add_argument(
-        "--no-graph", dest="graph", action="store_false",
+        "--no-graph",
+        dest="graph",
+        action="store_false",
         help="use eager timing (includes host dispatch overhead) instead of the "
-             "default CUDA-graph replay (pure device time).",
+        "default CUDA-graph replay (pure device time).",
     )
     parser.add_argument(
         "--timing",
@@ -750,12 +803,9 @@ def main():
     parser.add_argument("--jsonl", default="", help="Optional JSONL output path written by rank 0.")
     parser.set_defaults(graph=True)
     args = parser.parse_args()
-    if args.hidden not in SUPPORTED_HIDDEN_SIZES:
+    if args.hidden <= 0 or args.hidden % 8 != 0:
         parser.error(
-            f"unsupported hidden size {args.hidden}; supported values are "
-            f"{', '.join(str(x) for x in SUPPORTED_HIDDEN_SIZES)}. "
-            "The underlying fused kernels enforce "
-            "TORCH_CHECK(hidden_size == 4096 || hidden_size == 5120 || hidden_size == 7168)."
+            f"unsupported hidden size {args.hidden}; hidden size must be positive and divisible by 8."
         )
 
     world_size = 8
@@ -770,6 +820,7 @@ def main():
                 args.master_port,
                 args.tokens,
                 args.hidden,
+                args.dtype,
                 args.num_max_blocks,
                 args.warmup,
                 args.iters,

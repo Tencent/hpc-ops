@@ -2,6 +2,7 @@
 
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_pipeline.h>
 
 #include <algorithm>
@@ -105,11 +106,16 @@ __global__ __launch_bounds__(128) void twoshotAllreduceKernel(
       }
     }
 
-    // Store vectorized result
+    // Store vectorized result, sanitizing any -0.0f underflow that would collide
+    // with the Lamport sentinel.
     PackedVec<PackedType, T> packedAccum;
 #pragma unroll
     for (int i = 0; i < kELTS_PER_THREAD; i++) {
-      packedAccum.elements[i] = fromFloat<T>(accum[i]);
+      T elem = fromFloat<T>(accum[i]);
+      if (isNegZero(elem)) {
+        elem = fromFloat<T>(0.F);
+      }
+      packedAccum.elements[i] = elem;
     }
     reinterpret_cast<PackedType*>(&broadcastBufW[token * tokenDim])[packedIdx] = packedAccum.packed;
   }
@@ -191,7 +197,8 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(T_IN* outputPreNorm, T_OU
 #pragma unroll
   for (uint32_t i = 0; i < LoadsPerThread; i++) {
     uint32_t const threadLoadOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
-    if (blockOffset * blockChunkSize + threadLoadOffset < dim) {
+    if (threadLoadOffset < blockChunkSize &&
+        blockOffset * blockChunkSize + threadLoadOffset < dim) {
       copyF4(&smemResidual[threadLoadOffset], &residual[blockLoadOffset + threadLoadOffset]);
     }
   }
@@ -199,7 +206,8 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(T_IN* outputPreNorm, T_OU
 #pragma unroll
   for (uint32_t i = 0; i < LoadsPerThread; i++) {
     uint32_t const threadLoadOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
-    if (blockOffset * blockChunkSize + threadLoadOffset < dim) {
+    if (threadLoadOffset < blockChunkSize &&
+        blockOffset * blockChunkSize + threadLoadOffset < dim) {
       copyF4(&smemGamma[threadLoadOffset], &gamma[blockOffset * blockChunkSize + threadLoadOffset]);
     }
   }
@@ -214,7 +222,8 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(T_IN* outputPreNorm, T_OU
     for (uint32_t i = 0; i < LoadsPerThread; i++) {
       uint32_t threadLoadOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
 
-      if (blockOffset * blockChunkSize + threadLoadOffset < dim) {
+      if (threadLoadOffset < blockChunkSize &&
+          blockOffset * blockChunkSize + threadLoadOffset < dim) {
         float4* dst4 = reinterpret_cast<float4*>(&smemInput[threadLoadOffset]);
         float4 const* src4 = reinterpret_cast<float4 const*>(&input[offsets[i]]);
 
@@ -232,16 +241,18 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(T_IN* outputPreNorm, T_OU
   float threadSum = 0.f;
 #pragma unroll
   for (int i = 0; i < LoadsPerThread; i++) {
-    int threadLoadOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
-    if (blockOffset * blockChunkSize + threadLoadOffset < dim) {
+    uint32_t threadLoadOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
+    if (threadLoadOffset < blockChunkSize &&
+        blockOffset * blockChunkSize + threadLoadOffset < dim) {
       PackedVec<float4, T_IN> inp{.packed = loadPacked<float4>(&smemInput[threadLoadOffset])};
       PackedVec<float4, T_IN> res{.packed = loadPacked<float4>(&smemResidual[threadLoadOffset])};
 
       PackedVec<float4, T_IN> inp_plus_res = inp + res;
 #pragma unroll
       for (int j = 0; j < kELTS_PER_LOAD; j++) {
-        rInput[i * kELTS_PER_LOAD + j] = toFloat<T_IN>(inp_plus_res.elements[j]);
-        threadSum += toFloat<T_IN>(inp_plus_res.elements[j] * inp_plus_res.elements[j]);
+        float val_f = toFloat<T_IN>(inp_plus_res.elements[j]);
+        rInput[i * kELTS_PER_LOAD + j] = val_f;
+        threadSum += val_f * val_f;
       }
 
       *reinterpret_cast<float4*>(&outputPreNorm[blockLoadOffset + threadLoadOffset]) =
@@ -276,7 +287,8 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(T_IN* outputPreNorm, T_OU
   for (int i = 0; i < LoadsPerThread; i++) {
     PackedVec<float4, T_OUT> r_out;
     uint32_t threadLoadOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
-    if (blockOffset * blockChunkSize + threadLoadOffset < dim) {
+    if (threadLoadOffset < blockChunkSize &&
+        blockOffset * blockChunkSize + threadLoadOffset < dim) {
       PackedVec<float4, T_IN> gamma = {.packed = loadPacked<float4>(&smemGamma[threadLoadOffset])};
 
 #pragma unroll
@@ -302,6 +314,9 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(T_IN* outputPreNorm, T_OU
 template <typename T>
 cudaError_t fuse_allreduce_rmsnorm_low_latency_async(AllReduceFusionParams const& params) {
   int const numTokens = params.numTokens;
+  if (numTokens <= 0) {
+    return cudaSuccess;
+  }
   int const tokenDim = params.tokenDim;
   int const numEltsPerThread = sizeof(float4) / sizeof(T);
   if (tokenDim % numEltsPerThread != 0) {
@@ -385,9 +400,8 @@ cudaError_t fuse_allreduce_rmsnorm_low_latency_async(AllReduceFusionParams const
     rnAttrs[1].val.clusterDim.x = 1;
     rnAttrs[1].val.clusterDim.y = rnClusterSize;
     rnAttrs[1].val.clusterDim.z = 1;
-    rnConfig.numAttrs = 2;
-
     bool const rnUseCGA = rnClusterSize > 1;
+    rnConfig.numAttrs = rnUseCGA ? 2 : 1;
     int const dimPadded = round_up(tokenDim, numEltsPerThread * rnNumThreads);
     int const iters = dimPadded / rnNumThreads;
 
@@ -416,38 +430,34 @@ cudaError_t fuse_allreduce_rmsnorm_low_latency_async(AllReduceFusionParams const
     T* bufferInput = reinterpret_cast<T*>(params.bufferPtrLocal);
     T const* gamma = reinterpret_cast<T const*>(params.gamma);
     T const* residualIn = reinterpret_cast<T const*>(params.residualIn);
-    if (rnUseCGA) {
-      RUN_RMSNORM_KERNEL(1);
-    } else {
-      switch (rnLoadsPerThread) {
-        case 1:
-          RUN_RMSNORM_KERNEL(1);
-          break;
-        case 2:
-          RUN_RMSNORM_KERNEL(2);
-          break;
-        case 3:
-          RUN_RMSNORM_KERNEL(3);
-          break;
-        case 4:
-          RUN_RMSNORM_KERNEL(4);
-          break;
-        case 5:
-          RUN_RMSNORM_KERNEL(5);
-          break;
-        case 6:
-          RUN_RMSNORM_KERNEL(6);
-          break;
-        case 7:
-          RUN_RMSNORM_KERNEL(7);
-          break;
-        case 8:
-          RUN_RMSNORM_KERNEL(8);
-          break;
-        default:
-          return cudaErrorInvalidValue;
-      }  // switch (rnLoadsPerThread)
-    }  // if (rnUseCGA)
+    switch (rnLoadsPerThread) {
+      case 1:
+        RUN_RMSNORM_KERNEL(1);
+        break;
+      case 2:
+        RUN_RMSNORM_KERNEL(2);
+        break;
+      case 3:
+        RUN_RMSNORM_KERNEL(3);
+        break;
+      case 4:
+        RUN_RMSNORM_KERNEL(4);
+        break;
+      case 5:
+        RUN_RMSNORM_KERNEL(5);
+        break;
+      case 6:
+        RUN_RMSNORM_KERNEL(6);
+        break;
+      case 7:
+        RUN_RMSNORM_KERNEL(7);
+        break;
+      case 8:
+        RUN_RMSNORM_KERNEL(8);
+        break;
+      default:
+        return cudaErrorInvalidValue;
+    }  // switch (rnLoadsPerThread)
 #undef RUN_RMSNORM_KERNEL
   }  // if (params.rmsNormFusion)
   return cudaSuccess;
@@ -456,6 +466,8 @@ cudaError_t fuse_allreduce_rmsnorm_low_latency_async(AllReduceFusionParams const
 // Explicit template instantiations so that symbols are available to callers
 // compiled in other translation units (e.g. entry.cc compiled by host compiler).
 template cudaError_t fuse_allreduce_rmsnorm_low_latency_async<__nv_bfloat16>(
+    AllReduceFusionParams const& params);
+template cudaError_t fuse_allreduce_rmsnorm_low_latency_async<__half>(
     AllReduceFusionParams const& params);
 
 }  // namespace allreduce

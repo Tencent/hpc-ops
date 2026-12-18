@@ -258,6 +258,17 @@ __device__ __forceinline__ auto multi_load_reduce_add(const void *ptr) {
         : "l"(ptr)
         : "memory");
     return v;
+  } else if constexpr (std::is_same_v<T, __half2> && N == 4) {
+    using V = vec_t<T, N>;
+    V v;
+    auto *l = reinterpret_cast<uint4 *>(&v);
+    asm volatile(
+        "multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.f16x2"
+        " {%0,%1,%2,%3}, [%4];"
+        : "=r"(l->x), "=r"(l->y), "=r"(l->z), "=r"(l->w)
+        : "l"(ptr)
+        : "memory");
+    return v;
   }
 }
 
