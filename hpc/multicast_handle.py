@@ -27,7 +27,9 @@ class MulticastHandle:
 
         def get_signal_size():
             MAX_CUDA_P2P_DOMAIN_SIZE = 72  # NVIDIA GB200 NVL72
-            max_num_blocks = torch.cuda.get_device_properties(0).multi_processor_count
+            max_num_blocks = torch.cuda.get_device_properties(
+                multicomm.GetDeviceId()
+            ).multi_processor_count
             # Maximally, a rank will need to sync with all other ranks, over all
             # channels. Each signal is 32 bits, which is the minimum unit for atomic cas.
             SIGNAL_SIZE = MAX_CUDA_P2P_DOMAIN_SIZE * max_num_blocks * 4
@@ -102,7 +104,7 @@ class MulticastHandle:
     def get_buffer(
         self, rank: int, *sizes: Any, dtype: Optional[torch.dtype] = None, storage_offset: int = 0
     ) -> torch.Tensor:
-        assert 0 <= rank <= self.world_size
+        assert 0 <= rank < self.world_size
 
         if len(sizes) == 1 and isinstance(sizes[0], Sequence):
             sizes = tuple(sizes[0])
@@ -129,7 +131,7 @@ class MulticastHandle:
         # force signal buffer use uint32
         dtype = torch.uint32
 
-        assert 0 <= rank <= self.world_size
+        assert 0 <= rank < self.world_size
 
         if len(sizes) == 1 and isinstance(sizes[0], Sequence):
             sizes = tuple(sizes[0])

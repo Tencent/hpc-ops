@@ -32,18 +32,34 @@ void fuse_allreduce_rmsnorm_high_throughput_entry(
   TORCH_CHECK(weight.is_contiguous(), "weight tensor must be contigous");
   TORCH_CHECK(signal.is_contiguous(), "signal tensor must be contigous");
 
-  TORCH_CHECK(input.scalar_type() == torch::kBFloat16, "input tensor data type must be bfloat16");
-  TORCH_CHECK(mc_input.scalar_type() == torch::kBFloat16,
-              "mc_input tensor data type must be bfloat16");
-  TORCH_CHECK(in_residual.scalar_type() == torch::kBFloat16,
-              "residual tensor data type must be bfloat16");
-  TORCH_CHECK(output.scalar_type() == torch::kBFloat16, "output tensor data type must be bfloat16");
-  TORCH_CHECK(mc_output.scalar_type() == torch::kBFloat16,
-              "mc_output tensor data type must be bfloat16");
-  TORCH_CHECK(out_residual.scalar_type() == torch::kBFloat16,
-              "output residual tensor data type must be bfloat16");
-  TORCH_CHECK(weight.scalar_type() == torch::kBFloat16, "weight tensor data type must be bfloat16");
+  auto dtype = input.scalar_type();
+  TORCH_CHECK(dtype == torch::kBFloat16 || dtype == torch::kHalf,
+              "input tensor data type must be bfloat16 or float16");
+  TORCH_CHECK(mc_input.scalar_type() == dtype, "mc_input tensor data type mismatch");
+  TORCH_CHECK(in_residual.scalar_type() == dtype, "residual tensor data type mismatch");
+  TORCH_CHECK(output.scalar_type() == dtype, "output tensor data type mismatch");
+  TORCH_CHECK(mc_output.scalar_type() == dtype, "mc_output tensor data type mismatch");
+  TORCH_CHECK(out_residual.scalar_type() == dtype, "output residual tensor data type mismatch");
+  TORCH_CHECK(weight.scalar_type() == dtype, "weight tensor data type mismatch");
   TORCH_CHECK(signal.scalar_type() == torch::kInt64, "signal tensor data type must be int64");
+
+  TORCH_CHECK(input.dim() >= 1, "input tensor must have at least 1 dimension");
+  int64_t hidden_size_64 = input.size(-1);
+  TORCH_CHECK(hidden_size_64 > 0 && hidden_size_64 % 8 == 0,
+              "hidden_size must be positive and divisible by 8, got ", hidden_size_64);
+  TORCH_CHECK(weight.dim() == 1 && weight.size(0) == hidden_size_64,
+              "weight shape mismatch: expected (", hidden_size_64, ")");
+  TORCH_CHECK(mc_input.sizes() == input.sizes(), "mc_input shape mismatch");
+  TORCH_CHECK(in_residual.sizes() == input.sizes(), "in_residual shape mismatch");
+  TORCH_CHECK(output.sizes() == input.sizes(), "output shape mismatch");
+  TORCH_CHECK(mc_output.sizes() == input.sizes(), "mc_output shape mismatch");
+  TORCH_CHECK(out_residual.sizes() == input.sizes(), "out_residual shape mismatch");
+  TORCH_CHECK(world_size >= 2, "world_size must be >= 2, got ", world_size);
+  TORCH_CHECK(rank >= 0 && rank < world_size, "rank must be between 0 and world_size-1, got ",
+              rank);
+  TORCH_CHECK(signal.dim() == 1 && signal.size(0) >= world_size,
+              "signal must be 1D with size >= world_size");
+  TORCH_CHECK(num_max_blocks > 0, "num_max_blocks must be positive, got ", num_max_blocks);
 
   const auto *input_ptr = input.const_data_ptr();
   const auto *mc_input_ptr = mc_input.const_data_ptr();
@@ -55,11 +71,12 @@ void fuse_allreduce_rmsnorm_high_throughput_entry(
   auto *out_res_ptr = out_residual.mutable_data_ptr();
   auto *signal_ptr = signal.mutable_data_ptr();
 
-  int hidden_size = input.size(-1);
-  int num_tokens = input.numel() / hidden_size;
+  int hidden_size = static_cast<int>(hidden_size_64);
+  int num_tokens = static_cast<int>(input.numel() / hidden_size_64);
+  if (num_tokens == 0) {
+    return;
+  }
 
-  TORCH_CHECK(hidden_size == 4096 || hidden_size == 5120 || hidden_size == 7168,
-              "unsupported hidden_size");
   bool ptrs_are_aligned = (reinterpret_cast<int64_t>(input_ptr) % 16 == 0 &&
                            reinterpret_cast<int64_t>(mc_input_ptr) % 16 == 0 &&
                            reinterpret_cast<int64_t>(in_res_ptr) % 16 == 0 &&
@@ -70,9 +87,20 @@ void fuse_allreduce_rmsnorm_high_throughput_entry(
                            reinterpret_cast<int64_t>(signal_ptr) % 16 == 0);
   TORCH_CHECK(ptrs_are_aligned, "pointer must be aligned to 16");
 
-  fuse_allreduce_rmsnorm_high_throughput_async(
-      input_ptr, mc_input_ptr, in_res_ptr, weight_ptr, output_ptr, mc_output_ptr, out_res_ptr,
-      signal_ptr, rank, world_size, num_max_blocks, rms_norm_eps, num_tokens, hidden_size, stream);
+  cudaError_t status = cudaSuccess;
+  if (dtype == torch::kBFloat16) {
+    status = fuse_allreduce_rmsnorm_high_throughput_async<__nv_bfloat16>(
+        input_ptr, mc_input_ptr, in_res_ptr, weight_ptr, output_ptr, mc_output_ptr, out_res_ptr,
+        signal_ptr, rank, world_size, num_max_blocks, rms_norm_eps, num_tokens, hidden_size,
+        stream);
+  } else {
+    status = fuse_allreduce_rmsnorm_high_throughput_async<__half>(
+        input_ptr, mc_input_ptr, in_res_ptr, weight_ptr, output_ptr, mc_output_ptr, out_res_ptr,
+        signal_ptr, rank, world_size, num_max_blocks, rms_norm_eps, num_tokens, hidden_size,
+        stream);
+  }
+  TORCH_CHECK(status == cudaSuccess, "fuse_allreduce_rmsnorm_high_throughput failed with error: ",
+              cudaGetErrorString(status));
 }
 
 void fuse_allreduce_rmsnorm_low_latency_entry(
@@ -87,6 +115,7 @@ void fuse_allreduce_rmsnorm_low_latency_entry(
     const torch::Tensor &residual_in,   // [num_tokens, token_dim]
     const torch::Tensor &weight_gamma,  // [token_dim]
     double rms_norm_eps) {
+  (void)use_two_shot;
   auto stream = at::cuda::getCurrentCUDAStream(input_x.get_device());
 
   // Contiguous checks
@@ -96,23 +125,14 @@ void fuse_allreduce_rmsnorm_low_latency_entry(
   TORCH_CHECK(multinode_x.is_contiguous(), "multinode_x tensor must be contigous");
   TORCH_CHECK(buffer_flags.is_contiguous(), "buffer_flags tensor must be contigous");
   TORCH_CHECK(output_x.is_contiguous(), "output_x tensor must be contigous");
-  TORCH_CHECK(residual_in.is_contiguous(), "residual_in tensor must be contigous");
-  TORCH_CHECK(residual_out.is_contiguous(), "residual_out tensor must be contigous");
-  TORCH_CHECK(weight_gamma.is_contiguous(), "weight_gamma tensor must be contigous");
 
   // Dtype checks
-  TORCH_CHECK(input_x.scalar_type() == torch::kBFloat16,
-              "input_x tensor data type must be bfloat16");
-  TORCH_CHECK(multicast_x.scalar_type() == torch::kBFloat16,
-              "multicast_x tensor data type must be bfloat16");
-  TORCH_CHECK(output_x.scalar_type() == torch::kBFloat16,
-              "output_x tensor data type must be bfloat16");
-  TORCH_CHECK(residual_in.scalar_type() == torch::kBFloat16,
-              "residual_in tensor data type must be bfloat16");
-  TORCH_CHECK(residual_out.scalar_type() == torch::kBFloat16,
-              "residual_out tensor data type must be bfloat16");
-  TORCH_CHECK(weight_gamma.scalar_type() == torch::kBFloat16,
-              "weight_gamma tensor data type must be bfloat16");
+  auto dtype = input_x.scalar_type();
+  TORCH_CHECK(dtype == torch::kBFloat16 || dtype == torch::kHalf,
+              "input_x tensor data type must be bfloat16 or float16");
+  TORCH_CHECK(multicast_x.scalar_type() == dtype,
+              "multicast_x tensor data type must match input_x");
+  TORCH_CHECK(output_x.scalar_type() == dtype, "output_x tensor data type must match input_x");
   TORCH_CHECK(data_buffer_ptrs.scalar_type() == torch::kInt64,
               "data_buffer_ptrs tensor data type must be int64");
   TORCH_CHECK(
@@ -123,9 +143,9 @@ void fuse_allreduce_rmsnorm_low_latency_entry(
   TORCH_CHECK(input_x.dim() == 2, "input_x must be 2D [num_tokens, token_dim]");
   int64_t num_tokens = input_x.size(0);
   int64_t token_dim = input_x.size(1);
-  using c_type = __nv_bfloat16;
-  TORCH_CHECK(token_dim % (sizeof(float4) / sizeof(c_type)) == 0, "token_dim must be divisible by ",
-              sizeof(float4) / sizeof(c_type));
+  constexpr int64_t kEltsPer16B = 8;
+  TORCH_CHECK(token_dim > 0 && token_dim % kEltsPer16B == 0,
+              "token_dim must be positive and divisible by ", kEltsPer16B);
   TORCH_CHECK(output_x.size(0) == num_tokens && output_x.size(1) == token_dim,
               "output_x shape mismatch: expected (", num_tokens, ", ", token_dim, ") but got (",
               output_x.size(0), ", ", output_x.size(1), ")");
@@ -135,6 +155,15 @@ void fuse_allreduce_rmsnorm_low_latency_entry(
               rank);
 
   if (rmsnorm_fusion) {
+    TORCH_CHECK(residual_in.is_contiguous(), "residual_in tensor must be contigous");
+    TORCH_CHECK(residual_out.is_contiguous(), "residual_out tensor must be contigous");
+    TORCH_CHECK(weight_gamma.is_contiguous(), "weight_gamma tensor must be contigous");
+    TORCH_CHECK(residual_in.scalar_type() == dtype,
+                "residual_in tensor data type must match input_x");
+    TORCH_CHECK(residual_out.scalar_type() == dtype,
+                "residual_out tensor data type must match input_x");
+    TORCH_CHECK(weight_gamma.scalar_type() == dtype,
+                "weight_gamma tensor data type must match input_x");
     TORCH_CHECK(residual_in.size(0) == num_tokens && residual_in.size(1) == token_dim,
                 "residual_in shape mismatch: expected (", num_tokens, ", ", token_dim,
                 ") but got (", residual_in.size(0), ", ", residual_in.size(1), ")");
@@ -146,15 +175,19 @@ void fuse_allreduce_rmsnorm_low_latency_entry(
                 ") but got (", weight_gamma.size(0), ")");
   }
 
+  if (num_tokens == 0) {
+    return;
+  }
+
   // Acquire tensor pointers
   const auto *input_ptr = input_x.const_data_ptr();
   const auto *multicast_ptr = multicast_x.const_data_ptr();
   const auto *data_buffer_ptrs_ptr = data_buffer_ptrs.const_data_ptr();
-  const auto *residual_in_ptr = residual_in.const_data_ptr();
-  const auto *gamma_ptr = weight_gamma.const_data_ptr();
+  const auto *residual_in_ptr = rmsnorm_fusion ? residual_in.const_data_ptr() : nullptr;
+  const auto *gamma_ptr = rmsnorm_fusion ? weight_gamma.const_data_ptr() : nullptr;
 
   auto *output_ptr = output_x.mutable_data_ptr();
-  auto *residual_out_ptr = residual_out.mutable_data_ptr();
+  auto *residual_out_ptr = rmsnorm_fusion ? residual_out.mutable_data_ptr() : nullptr;
   auto *multinode_ptr = multinode_x.mutable_data_ptr();
   auto *buffer_flags_ptr = buffer_flags.mutable_data_ptr();
 
@@ -175,16 +208,21 @@ void fuse_allreduce_rmsnorm_low_latency_entry(
 
   // input data
   params.input = input_ptr;
-  params.residualIn = rmsnorm_fusion ? residual_in_ptr : nullptr;
-  params.gamma = rmsnorm_fusion ? gamma_ptr : nullptr;
+  params.residualIn = residual_in_ptr;
+  params.gamma = gamma_ptr;
   params.epsilon = rms_norm_eps;
 
   // output data
   params.output = output_ptr;
-  params.residualOut = rmsnorm_fusion ? residual_out_ptr : nullptr;
+  params.residualOut = residual_out_ptr;
   params.stream = stream;
 
-  cudaError_t status = fuse_allreduce_rmsnorm_low_latency_async<c_type>(params);
+  cudaError_t status = cudaSuccess;
+  if (dtype == torch::kBFloat16) {
+    status = fuse_allreduce_rmsnorm_low_latency_async<__nv_bfloat16>(params);
+  } else {
+    status = fuse_allreduce_rmsnorm_low_latency_async<__half>(params);
+  }
 
   TORCH_CHECK(status == cudaSuccess,
               "fuse_allreduce_rmsnorm_low_latency failed with error: ", cudaGetErrorString(status));

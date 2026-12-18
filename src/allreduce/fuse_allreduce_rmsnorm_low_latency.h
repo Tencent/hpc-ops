@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -465,22 +466,17 @@ inline __device__ T blockReduceSum(T val) {
 
 #endif  // __CUDACC__
 
-// A helper function to tune the grid configuration for fused oneshot and rmsnorm kernels
+// Tune the grid configuration for the Lamport RMSNorm epilogue kernel.
 // Return (block_size, cluster_size, loads_per_thread)
-// TODO(draken): I have modified this function. This function assumes the target is B200 (sm_100),
-// which always supports CGA.
 inline std::tuple<int, int, int> adjustGridConfig(int numTokens, int dim, int eltsPerThread) {
-  // B200 always supports CGA, start with the preferred cluster size
   int clusterSize = 8;
-  int blockSize = 128;
-  // ========================== Adjust the grid configuration ==========================
   int threadsNeeded = ceil_div(dim, eltsPerThread);
   int loadsPerThread = 1;
 
   while (threadsNeeded % clusterSize != 0 && clusterSize > 1) {
     clusterSize /= 2;
   }
-  blockSize = ceil_div(threadsNeeded, clusterSize);
+  int blockSize = ceil_div(threadsNeeded, clusterSize);
   while (blockSize < 128 && clusterSize >= 2) {
     blockSize *= 2;
     clusterSize /= 2;
@@ -490,13 +486,32 @@ inline std::tuple<int, int, int> adjustGridConfig(int numTokens, int dim, int el
     blockSize *= 2;
     clusterSize /= 2;
   }
-  // Trying to scale up use CGA
-  while (blockSize > 1024) {
-    if (clusterSize < 8) {
-      clusterSize = clusterSize << 1;
-    } else {
-      break;
+  // When wave occupancy already saturates SMs and per-token work fits <= 4096 vectors
+  // (so dynamic shared memory fits within 192 KB), prefer clusterSize == 1 without CGA overhead.
+  if (clusterSize > 1 && numTokens * clusterSize > smCount && threadsNeeded <= 4096) {
+    clusterSize = 1;
+    loadsPerThread = ceil_div(threadsNeeded, 1024);
+    blockSize = ceil_div(threadsNeeded, loadsPerThread);
+  }
+  // Ensure per-CTA chunk fits dynamic shared memory (<= 4096 vectors = 32768 elems/CTA -> <= 192
+  // KB).
+  while (ceil_div(threadsNeeded, clusterSize) > 4096 && clusterSize < 8) {
+    clusterSize <<= 1;
+  }
+  blockSize = ceil_div(threadsNeeded, clusterSize * loadsPerThread);
+  // Prefer scaling up CGA first when SM budget allows, otherwise increase loadsPerThread up to 8.
+  while (blockSize > 1024 && clusterSize < 8 && numTokens * (clusterSize << 1) <= smCount &&
+         threadsNeeded % (clusterSize << 1) == 0) {
+    clusterSize <<= 1;
+    blockSize = ceil_div(threadsNeeded, clusterSize * loadsPerThread);
+  }
+  if (blockSize > 1024) {
+    loadsPerThread = ceil_div(threadsNeeded, clusterSize * 1024);
+    while (loadsPerThread > 8 && clusterSize < 8) {
+      clusterSize <<= 1;
+      loadsPerThread = ceil_div(threadsNeeded, clusterSize * 1024);
     }
+    loadsPerThread = std::min(loadsPerThread, 8);
     blockSize = ceil_div(threadsNeeded, clusterSize * loadsPerThread);
   }
   return {blockSize, clusterSize, loadsPerThread};
