@@ -17,6 +17,7 @@ constexpr int kAdaptiveLargeTile = 48;
 constexpr int kAdaptiveNarrowGateTile = 8;
 constexpr int kAdaptiveMaxExperts = 512;
 constexpr int kAdaptiveMinRoutes = 1536;
+constexpr int kAdaptiveMinRoutesPerExpert = 12;
 constexpr int kRoutingThreads = 256;
 constexpr int kWarpSize = 32;
 constexpr int kExpertsPerMapBlock = kRoutingThreads / kWarpSize;
@@ -38,16 +39,20 @@ inline bool can_adapt_narrow_gate(const W4A8MoeShape &shape, int routes,
          gate.tile == Tile::kGateM16 && down.tile == Tile::kDownM16;
 }
 
-inline bool can_adapt_large_tiles(const group_gemm_cp_async::W4A8GemmPlan &gate,
+inline bool can_adapt_large_tiles(const W4A8MoeShape &shape, int total_num_seq,
+                                  const group_gemm_cp_async::W4A8GemmPlan &gate,
                                   const group_gemm_cp_async::W4A8GemmPlan &down) {
-  return gate.tile_m == kAdaptiveLargeTile && down.tile_m == kAdaptiveLargeTile;
+  constexpr int kTwelveScaleWidth = 12 * 128;
+  return shape.hidden_size == kTwelveScaleWidth && shape.intermediate_size == kTwelveScaleWidth &&
+         gate.tile_m == kAdaptiveLargeTile && down.tile_m == kAdaptiveLargeTile &&
+         total_num_seq < shape.num_experts * 24;
 }
 
 inline bool can_adapt_tile(const W4A8MoeShape &shape, const W4A8MoePlan &plan) {
-  if (can_adapt_large_tiles(plan.gate_up, plan.down)) return true;
-  // A half-full baseline tile on average justifies building the alternative.
+  if (can_adapt_large_tiles(shape, plan.total_num_seq, plan.gate_up, plan.down)) return true;
+  // Require enough average rows per expert for the M40 alternative to offset dual-launch overhead.
   return shape.num_experts <= kAdaptiveMaxExperts && plan.total_num_seq >= kAdaptiveMinRoutes &&
-         plan.total_num_seq >= shape.num_experts * (kAdaptiveBaseTile / 2) &&
+         plan.total_num_seq >= shape.num_experts * kAdaptiveMinRoutesPerExpert &&
          plan.gate_up.tile == group_gemm_cp_async::W4A8GemmPlan::Tile::kGateM16 &&
          plan.down.tile == group_gemm_cp_async::W4A8GemmPlan::Tile::kDownM16;
 }
@@ -105,9 +110,8 @@ __global__ void choose_adaptive_route_tile(int *counts, int *row_offsets, int *t
       use_alternate = total_alternate != 0 &&
                       16 * kAlternateTile * total_alternate <= 17 * kBaseTile * total_base;
     } else {
-      // Limit the wider gate/up task grid to the size of the baseline grid.
-      use_alternate = total_alternate != 0 &&
-                      total_alternate * alternate_gate_columns <= total_base * base_gate_columns;
+      // Switch to M40 when M16 causes at least 25% redundant weight reads.
+      use_alternate = total_alternate != 0 && 5 * total_alternate <= 4 * total_base;
     }
   }
   __syncthreads();
@@ -232,7 +236,7 @@ inline bool launch_adaptive_routes(const int *ids, const W4A8MoeWorkspace &works
     auto select = choose_adaptive_route_tile<kThreads, kAdaptiveBaseTile, kAdaptiveWideTile>;
     if (separate_gate)
       select = choose_adaptive_route_tile<kThreads, kAdaptiveBaseTile, kAdaptiveNarrowGateTile>;
-    else if (can_adapt_large_tiles(plan.gate_up, plan.down))
+    else if (can_adapt_large_tiles(shape, routes, plan.gate_up, plan.down))
       select = choose_adaptive_route_tile<kThreads, kAdaptiveWideTile, kAdaptiveLargeTile>;
     return cudaLaunchKernelEx(&scan_cfg, select, workspace.seqlens, workspace.cu_seqlens,
                               workspace.tiles, workspace.cu_tiles, experts, maps.base_gate_columns,

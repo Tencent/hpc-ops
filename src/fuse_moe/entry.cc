@@ -41,8 +41,11 @@ static torch::Tensor allocate_w4a8_workspace(const W4A8MoeShape &shape, const W4
   const auto down_input = reserve(rows * intermediate);
   const auto down_input_scale = reserve(rows * (intermediate / 128) * sizeof(float));
   const auto element_bytes = x.element_size();
-  const auto gate_up_output =
-      reserve(plan.gate_up.fuse_gate_up_quant ? 0 : rows * (2 * intermediate) * element_bytes);
+  const auto gate_up_output = reserve(
+      plan.gate_up.fuse_gate_up_quant
+          ? 0
+          : static_cast<int64_t>(plan.gate_up_split_k) * rows * (2 * intermediate) *
+                (plan.gate_up_split_k > 1 ? static_cast<int64_t>(sizeof(float)) : element_bytes));
   const auto down_output = reserve(rows * hidden * element_bytes);
   const auto row_indices = reserve(rows * sizeof(int));
   const auto topk_pos = reserve(rows * sizeof(int));

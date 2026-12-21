@@ -71,6 +71,48 @@ __device__ __forceinline__ void issue_weight_stage(uint8_t *shared_weight, uint8
   }
 }
 
+// Variant of issue_weight_stage using pre-hoisted per-task weight/scale base pointers.
+// Keeps K-loop address arithmetic minimal (no expert/n_base multiply or k_base shift) so
+// tight-register M=8 W13 kernels remain spill-free and preserve 4-5 CTAs/SM occupancy.
+template <class Config, bool kPairedGateUp>
+__device__ __forceinline__ void issue_weight_stage_hoisted(uint8_t *shared_weight,
+                                                           uint8_t *shared_relative,
+                                                           const int32_t *weight_task_base,
+                                                           const uint8_t *relative_task_base,
+                                                           int tile, int n, int thread) {
+  static_assert(!kPairedGateUp || Config::kTileN == 256 || Config::kTileN == 512);
+  const int local_thread = thread % 128;
+  const int warpgroup = thread / 128;
+  const int64_t plane_stride = static_cast<int64_t>(n) * 8;
+  const int32_t *k_weight =
+      weight_task_base + static_cast<int64_t>(tile * 2) * plane_stride + local_thread * 4;
+#pragma unroll
+  for (int plane = 0; plane < 2; ++plane) {
+    const int32_t *plane_ptr = k_weight + plane * plane_stride;
+#pragma unroll
+    for (int panel = 0; panel < Config::kPanelsPerWarpGroup; ++panel) {
+      const int col_tile = warpgroup + panel * Config::kWarpGroups;
+      int column = col_tile * 64;
+      if constexpr (kPairedGateUp)
+        column = (col_tile % (Config::kTileN / 128)) * 64 +
+                 (col_tile / (Config::kTileN / 128)) * (n / 2);
+      const int offset = ((plane * (Config::kTileN / 64) + col_tile) * 128 + local_thread) * 16;
+      copy_weight_16(shared_weight + offset, plane_ptr + static_cast<int64_t>(column) * 8);
+    }
+  }
+  const uint8_t *k_rel = relative_task_base + static_cast<int64_t>(tile) * n * 4;
+#pragma unroll
+  for (int unit = thread; unit < Config::kRelativeStageBytes / 16; unit += Config::kThreads) {
+    const int byte = unit * 16;
+    int64_t source_byte = byte;
+    if constexpr (kPairedGateUp) {
+      constexpr int kHalfTileBytes = 2 * Config::kTileN;
+      source_byte = byte % kHalfTileBytes + static_cast<int64_t>(byte / kHalfTileBytes) * n * 2;
+    }
+    copy_weight_16(shared_relative + byte, k_rel + source_byte);
+  }
+}
+
 // The magnitude nibbles remain in fragment order. Their signs were interleaved
 // offline so two PRMT and two sign merges form eight E4M3 values, including
 // signed zero. exponent is the strict relative E8M0 byte in [1,12].
@@ -102,7 +144,7 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
                                                     const Issue &issue = nullptr) {
   static_assert(kPanel >= 0 && kPanel < Config::kPanelsPerWarpGroup);
   constexpr bool kIssuePerSlice = !std::is_same_v<Issue, decltype(nullptr)>;
-  constexpr bool kVectorScales = Config::kTileM == 40 || kIssuePerSlice;
+  constexpr bool kVectorScales = Config::kTileM == 40 || (kIssuePerSlice && Config::kTileM < 64);
   auto registers = cute::recast<uint32_t>(fragment);
   const int local_thread = thread % 128;
   const int tile = thread / 128 + kPanel * Config::kWarpGroups;
@@ -127,11 +169,18 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
           shared_weight)[(plane * (Config::kTileN / 64) + tile) * 128 + local_thread];
     const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
     auto decode_slice = [&](auto half_index) {
-      const int half = half_index;
+      constexpr int half = decltype(half_index)::value;
       const int ik = plane * 2 + half;
-      uint32_t scales;
+      uint32_t scale0, scale1;
       if constexpr (kVectorScales) {
-        scales = ((plane == 0 ? scale_words.x : scale_words.y) >> (half * 16)) & 0xffffu;
+        const uint32_t word = (plane == 0 ? scale_words.x : scale_words.y);
+        if constexpr (half == 0) {
+          scale0 = word & 255u;
+          scale1 = __byte_perm(word, 0u, 0x4441u);
+        } else {
+          scale0 = __byte_perm(word, 0u, 0x4442u);
+          scale1 = word >> 24;
+        }
       } else {
         // Keep the scale lifetime local to this K32 slice.
         uint16_t scale_pair_value;
@@ -139,31 +188,22 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
                      : "=h"(scale_pair_value)
                      : "r"(scale_address + ik * 2)
                      : "memory");
-        scales = scale_pair_value;
+        scale0 = scale_pair_value & 255u;
+        scale1 = scale_pair_value >> 8;
       }
-      const uint2 first = decode_fp4x8(words[half * 2], scales & 255u);
-      const uint2 second = decode_fp4x8(words[half * 2 + 1], scales >> 8);
+      const uint2 first = decode_fp4x8(words[half * 2], scale0);
+      const uint2 second = decode_fp4x8(words[half * 2 + 1], scale1);
       registers(0, 0, ik) = first.x;
       registers(1, 0, ik) = second.x;
       registers(2, 0, ik) = first.y;
       registers(3, 0, ik) = second.y;
       if constexpr (kIssuePerSlice) {
-        issue(cute::Int<decltype(plane_index)::value * 2 + decltype(half_index)::value>{});
+        issue(cute::Int<decltype(plane_index)::value * 2 + half>{});
       }
     };
-    if constexpr (kIssuePerSlice) {
-      cute::for_each(cute::make_seq<2>{}, decode_slice);
-    } else {
-#pragma unroll
-      for (int half = 0; half < 2; ++half) decode_slice(half);
-    }
+    cute::for_each(cute::make_seq<2>{}, decode_slice);
   };
-  if constexpr (kIssuePerSlice) {
-    cute::for_each(cute::make_seq<2>{}, decode_plane);
-  } else {
-#pragma unroll
-    for (int plane = 0; plane < 2; ++plane) decode_plane(plane);
-  }
+  cute::for_each(cute::make_seq<2>{}, decode_plane);
 }
 
 // Small-M activation paths move four adjacent FP32 scales per 16-byte copy.
@@ -380,7 +420,7 @@ struct W4A8CpAsyncPipeline {
     }
   }
 
-  template <int kMathM, class Destination, class Sources>
+  template <int kMathM, bool kHoistWeightBase = false, class Destination, class Sources>
   __device__ __forceinline__ static void prefetch(
       Destination &a_destination, Sources &activation_sources, int scale_source,
       const uint8_t *__restrict__ input, const float *__restrict__ input_scale,
@@ -415,10 +455,17 @@ struct W4A8CpAsyncPipeline {
                                                      scale_source, tile * kK, k, stage);
         }
       }
-      w4a8_detail::issue_weight_stage<Config, kPairedGateUp>(
-          shared_w + stage * Config::kPackedStageBytes,
-          shared_relative + stage * Config::kRelativeStageBytes, weight, relative, expert, n_base,
-          tile * kK, n, k, threadIdx.x);
+      if constexpr (kHoistWeightBase) {
+        w4a8_detail::issue_weight_stage_hoisted<Config, kPairedGateUp>(
+            shared_w + stage * Config::kPackedStageBytes,
+            shared_relative + stage * Config::kRelativeStageBytes, weight, relative, tile, n,
+            threadIdx.x);
+      } else {
+        w4a8_detail::issue_weight_stage<Config, kPairedGateUp>(
+            shared_w + stage * Config::kPackedStageBytes,
+            shared_relative + stage * Config::kRelativeStageBytes, weight, relative, expert, n_base,
+            tile * kK, n, k, threadIdx.x);
+      }
     }
     if constexpr (kPrefetchCommon) {
       const int column = threadIdx.x;
@@ -438,9 +485,10 @@ struct W4A8CpAsyncPipeline {
   }
 };
 
-// TMA loads the contiguous W2 activation and its scales. The packed weights and
+// TMA loads contiguous activation and its scales. The packed weights and
 // relative exponents join the same stage barrier through cp.async bulk copies.
-template <class Config, KernelSchedule Schedule, class TmaA, class TmaAS>
+template <class Config, KernelSchedule Schedule, class TmaA, class TmaAS,
+          bool kPairedGateUp = false>
 struct W4A8TmaPipeline {
   using Tin = typename Config::Tin;
   using Barrier = cutlass::arch::ClusterTransactionBarrier;
@@ -449,7 +497,11 @@ struct W4A8TmaPipeline {
   static constexpr int kK = Config::kTileK;
   static constexpr int kStages = Config::kStage;
   static constexpr int kScaleGroups = Schedule.fixed_k / 128;
-  static constexpr bool kRing = Schedule.activation == ActivationLoad::kTmaRing;
+  static constexpr bool kRingChunk4 = Schedule.activation == ActivationLoad::kTmaRingChunk4;
+  static constexpr bool kRing = Schedule.activation == ActivationLoad::kTmaRing || kRingChunk4;
+  // At M<64, each expert usually spans 1 M-tile (streaming weights, reused A);
+  // at M==64, experts span 2-4 M-tiles so weights benefit from L2 retention and tight reg count.
+  static constexpr bool kStreamWeights = kM < 64;
 
   const TmaA &tma_a;
   const TmaAS &tma_as;
@@ -477,21 +529,42 @@ struct W4A8TmaPipeline {
   __device__ __forceinline__ void prefetch_task(const int4 *task_map, const int *cu_seqlens,
                                                 int task_map_len, int task_id, int begin,
                                                 int end) const {
-    if (threadIdx.x != 0 || task_id >= task_map_len) return;
-    const int4 task = task_map[task_id];
-    if (task.x < 0) return;
-    load_tiles(task.x, cu_seqlens[task.x] + task.y * kM, task.z * kN, begin, end);
+    if constexpr (kStreamWeights) {
+      if (threadIdx.x >= 32 || !cute::elect_one_sync() || task_id >= task_map_len) return;
+      const int4 task = task_map[task_id];
+      if (task.x < 0) return;
+      const int expert = task.x;
+      const int col = task.z * (kPairedGateUp ? kN / 2 : kN);
+      const int32_t *w_base =
+          weight + static_cast<int64_t>(expert) * (k / 64) * n * 8 + static_cast<int64_t>(col) * 8;
+      const uint8_t *r_base =
+          relative + static_cast<int64_t>(expert) * num_k * n * 4 + static_cast<int64_t>(col) * 4;
+      load_tiles(expert, cu_seqlens[expert] + task.y * kM, col, w_base, r_base, begin, end);
+    } else {
+      if (threadIdx.x != 0 || task_id >= task_map_len) return;
+      const int4 task = task_map[task_id];
+      if (task.x < 0) return;
+      const int col = task.z * (kPairedGateUp ? kN / 2 : kN);
+      load_tiles(task.x, cu_seqlens[task.x] + task.y * kM, col, nullptr, nullptr, begin, end);
+    }
   }
 
   __device__ __forceinline__ void wait(int stage) const { Barrier::wait(ready + stage, phase); }
 
-  __device__ __forceinline__ void finish_stage(int expert, int row, int col, int tile, int stage) {
+  __device__ __forceinline__ void finish_stage(int expert, int row, int col,
+                                               const int32_t *w_base, const uint8_t *r_base,
+                                               int tile, int stage) {
     if constexpr (kRing) {
       if (tile + kStages < num_k) {
-        // All warpgroups consumed the stage before the async proxy reuses it.
-        cutlass::arch::fence_view_async_shared();
+        // All warpgroups completed LDS and WGMMA reads of this stage.
         __syncthreads();
-        if (threadIdx.x == 0) load_tiles(expert, row, col, tile + kStages, tile + kStages + 1);
+        if constexpr (kStreamWeights) {
+          if (threadIdx.x < 32 && cute::elect_one_sync())
+            load_tiles(expert, row, col, w_base, r_base, tile + kStages, tile + kStages + 1);
+        } else {
+          if (threadIdx.x == 0)
+            load_tiles(expert, row, col, nullptr, nullptr, tile + kStages, tile + kStages + 1);
+        }
       }
       phase ^= stage == kStages - 1;
     }
@@ -502,13 +575,24 @@ struct W4A8TmaPipeline {
   }
 
  private:
-  __device__ __forceinline__ void load_tiles(int expert, int row, int col, int begin,
-                                             int end) const {
+  __device__ __forceinline__ static void bulk_copy_weight(void *smem_ptr, const void *gmem_ptr,
+                                                          int bytes, const uint64_t *bar_ptr) {
+    if constexpr (kStreamWeights) {
+      constexpr auto kWeightHint = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_FIRST);
+      cp_async_g2s_hint(smem_ptr, gmem_ptr, bytes, bar_ptr, kWeightHint);
+    } else {
+      cp_async_g2s(smem_ptr, gmem_ptr, bytes, bar_ptr);
+    }
+  }
+
+  __device__ __forceinline__ void load_tiles(int expert, int row, int col, const int32_t *w_base,
+                                             const uint8_t *r_base, int begin, int end) const {
     using namespace cute;  // NOLINT
     constexpr int kABytes = kM * kK * sizeof(Tin);
-    constexpr int kASBytes = kM * kScaleGroups * sizeof(float);
+    constexpr int kASBytes = (kRingChunk4 ? kStages : kScaleGroups) * kM * sizeof(float);
     constexpr int kPlaneBytes = Config::kPackedStageBytes / 2;
-    constexpr auto cache_hint = static_cast<uint64_t>(TMA::CacheHintSm90::EVICT_NORMAL);
+    constexpr auto kActHint = static_cast<uint64_t>(
+        kStreamWeights ? TMA::CacheHintSm90::EVICT_LAST : TMA::CacheHintSm90::EVICT_NORMAL);
     static_assert(cosize(typename Config::SmemLayoutA{}) == kABytes * kStages);
     static_assert(kStages * sizeof(uint64_t) <= kM * sizeof(int));
     if constexpr (kRing) {
@@ -519,42 +603,89 @@ struct W4A8TmaPipeline {
                      kStages * (Config::kPackedStageBytes + Config::kRelativeStageBytes)) %
                         128 ==
                     0);
-      static_assert(kScaleGroups <= 256 && kM <= 256 && kScaleGroups * sizeof(float) % 16 == 0);
+      if constexpr (kRingChunk4) {
+        static_assert(kStages == 4 && kASBytes % 128 == 0);
+      } else {
+        static_assert(kScaleGroups <= 256 && kM <= 256 && kScaleGroups * sizeof(float) % 16 == 0);
+      }
     }
-    auto a_coords = tma_a.get_tma_tensor(make_shape(source_rows, Int<Schedule.fixed_k>{}));
+    auto a_coords = [&]() {
+      if constexpr (Schedule.fixed_k != 0)
+        return tma_a.get_tma_tensor(make_shape(source_rows, Int<Schedule.fixed_k>{}));
+      else
+        return tma_a.get_tma_tensor(make_shape(source_rows, k));
+    }();
     for (int tile = begin; tile < end; ++tile) {
       const int stage = kRing ? tile % kStages : tile;
       auto *barrier = ready + stage;
+      const bool load_scales = kRingChunk4 ? (stage == 0) : (tile == 0);
       Barrier::arrive_and_expect_tx(barrier, kABytes + Config::kPackedStageBytes +
                                                  Config::kRelativeStageBytes +
-                                                 (tile == 0 ? kASBytes : 0));
+                                                 (load_scales ? kASBytes : 0));
       // The epilogue drops expert padding, including rows copied from the next expert.
       cute::apply(a_coords(row, tile * kK), [&](auto... coords) {
-        SM90_TMA_LOAD::copy(tma_a.get_tma_descriptor(), barrier, cache_hint,
+        SM90_TMA_LOAD::copy(tma_a.get_tma_descriptor(), barrier, kActHint,
                             shared_a + stage * kABytes / sizeof(Tin), coords...);
       });
-      if (tile == 0) {
-        if constexpr (kRing) {
+      if (load_scales) {
+        if constexpr (kRingChunk4) {
+          auto as_coords = tma_as.get_tma_tensor(make_shape(num_k, source_rows));
+          float *scale_dst = shared_scales + ((tile / kStages) & 1) * (kStages * kM);
+          cute::apply(as_coords(tile, row), [&](auto... coords) {
+            static_assert(sizeof...(coords) == 2);
+            SM90_TMA_LOAD::copy(tma_as.get_tma_descriptor(), barrier, kActHint, scale_dst,
+                                coords...);
+          });
+        } else if constexpr (kRing) {
           auto as_coords = tma_as.get_tma_tensor(make_shape(Int<kScaleGroups>{}, source_rows));
           cute::apply(as_coords(0, row), [&](auto... coords) {
             static_assert(sizeof...(coords) == 2);
-            SM90_TMA_LOAD::copy(tma_as.get_tma_descriptor(), barrier, cache_hint, shared_scales,
+            SM90_TMA_LOAD::copy(tma_as.get_tma_descriptor(), barrier, kActHint, shared_scales,
                                 coords...);
           });
         } else {
-          SM90_TMA_LOAD_1D::copy(tma_as.get_tma_descriptor(), barrier, cache_hint, shared_scales,
+          SM90_TMA_LOAD_1D::copy(tma_as.get_tma_descriptor(), barrier, kActHint, shared_scales,
                                  row * num_k);
         }
       }
-      const auto *weight_plane =
-          weight + (static_cast<int64_t>(expert) * (k / 64) + tile * 2) * n * 8 + col * 8;
       auto *packed = shared_w + stage * Config::kPackedStageBytes;
-      cp_async_g2s(packed, weight_plane, kPlaneBytes, barrier);
-      cp_async_g2s(packed + kPlaneBytes, weight_plane + n * 8, kPlaneBytes, barrier);
-      const auto *weight_scale =
-          relative + ((static_cast<int64_t>(expert) * num_k + tile) * n + col) * 4;
-      cp_async_g2s(shared_relative + stage * Config::kRelativeStageBytes, weight_scale,
-                   Config::kRelativeStageBytes, barrier);
+      auto *rel_dst = shared_relative + stage * Config::kRelativeStageBytes;
+      const int32_t *weight_plane = [&]() {
+        if constexpr (kStreamWeights)
+          return w_base + static_cast<int64_t>(tile * 2) * n * 8;
+        else
+          return weight + (static_cast<int64_t>(expert) * (k / 64) + tile * 2) * n * 8 +
+                 static_cast<int64_t>(col) * 8;
+      }();
+      if constexpr (kPairedGateUp) {
+        constexpr int kHalfPlaneBytes = Config::kPackedStageBytes / 4;
+        bulk_copy_weight(packed, weight_plane, kHalfPlaneBytes, barrier);
+        bulk_copy_weight(packed + kHalfPlaneBytes, weight_plane + static_cast<int64_t>(n / 2) * 8,
+                         kHalfPlaneBytes, barrier);
+        bulk_copy_weight(packed + kPlaneBytes, weight_plane + static_cast<int64_t>(n) * 8,
+                         kHalfPlaneBytes, barrier);
+        bulk_copy_weight(packed + kPlaneBytes + kHalfPlaneBytes,
+                         weight_plane + static_cast<int64_t>(n + n / 2) * 8, kHalfPlaneBytes,
+                         barrier);
+      } else {
+        bulk_copy_weight(packed, weight_plane, kPlaneBytes, barrier);
+        bulk_copy_weight(packed + kPlaneBytes, weight_plane + n * 8, kPlaneBytes, barrier);
+      }
+      // Compute relative-scale pointer after packed-weight copies to avoid extending register life.
+      const uint8_t *weight_scale = [&]() {
+        if constexpr (kStreamWeights)
+          return r_base + static_cast<int64_t>(tile) * n * 4;
+        else
+          return relative + ((static_cast<int64_t>(expert) * num_k + tile) * n + col) * 4;
+      }();
+      if constexpr (kPairedGateUp) {
+        constexpr int kHalfRelBytes = Config::kRelativeStageBytes / 2;
+        bulk_copy_weight(rel_dst, weight_scale, kHalfRelBytes, barrier);
+        bulk_copy_weight(rel_dst + kHalfRelBytes, weight_scale + static_cast<int64_t>(n) * 2,
+                         kHalfRelBytes, barrier);
+      } else {
+        bulk_copy_weight(rel_dst, weight_scale, Config::kRelativeStageBytes, barrier);
+      }
     }
   }
 };

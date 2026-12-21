@@ -27,6 +27,7 @@ struct W4A8MoePlan {
   int down_num_tile_n;
   int gate_up_task_map_len;
   int down_task_map_len;
+  int gate_up_split_k = 1;
 };
 
 // Views into per-call scratch storage owned by the entry point.

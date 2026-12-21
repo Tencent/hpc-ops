@@ -66,6 +66,16 @@ __device__ __forceinline__ void cp_async_g2s(void *smem_ptr, const void *gmem_pt
       "l"(gmem_ptr), "r"(bytes), "r"(bar_int));
 }
 
+__device__ __forceinline__ void cp_async_g2s_hint(void *smem_ptr, const void *gmem_ptr, int bytes,
+                                                  const uint64_t *bar_ptr, uint64_t cache_hint) {
+  int smem_int = cute::cast_smem_ptr_to_uint(smem_ptr);
+  int bar_int = cute::cast_smem_ptr_to_uint(bar_ptr);
+  asm volatile(
+      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], "
+      "%2, [%3], %4;\n" ::"r"(smem_int),
+      "l"(gmem_ptr), "r"(bytes), "r"(bar_int), "l"(cache_hint));
+}
+
 }  // namespace hpc
 
 #endif  // SRC_UTILS_TMA_CUH_
