@@ -116,21 +116,30 @@ __device__ __forceinline__ void issue_weight_stage_hoisted(uint8_t *shared_weigh
 // The magnitude nibbles remain in fragment order. Their signs were interleaved
 // offline so two PRMT and two sign merges form eight E4M3 values, including
 // signed zero. exponent is the strict relative E8M0 byte in [1,12].
+__device__ __forceinline__ uint32_t prmt_b32(uint32_t a, uint32_t b, uint32_t s) {
+  uint32_t res;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(s));
+  return res;
+}
+
+__device__ __forceinline__ uint32_t lop3_and_or(uint32_t a, uint32_t b, uint32_t c) {
+  uint32_t res;
+  asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
+  return res;
+}
+
 __device__ __forceinline__ uint2 decode_fp4x8(uint32_t packed, uint32_t exponent) {
   const uint32_t table_lo = exponent * 0x08080800u + 0x0c080000u;
   const uint32_t table_hi = exponent * 0x08080808u + 0x1c181410u;
-  uint2 magnitude;
-  asm("{ .reg .b32 s, t, a, b;\n"
-      "  and.b32 s, %2, 0x77777777;\n"
-      "  shr.u32 t, s, 16;\n"
-      "  prmt.b32 a, %3, %4, s;\n"
-      "  prmt.b32 b, %3, %4, t;\n"
-      "  mov.b32 %0, a;\n"
-      "  mov.b32 %1, b;\n"
-      "}"
-      : "=r"(magnitude.x), "=r"(magnitude.y)
-      : "r"(packed), "r"(table_lo), "r"(table_hi));
-  return {magnitude.x | ((packed << 4) & 0x80808080u), magnitude.y | (packed & 0x80808080u)};
+  const uint32_t selectors = packed & 0x77777777u;
+  uint32_t sel256;
+  asm("mov.u32 %0, 0x100;" : "=r"(sel256));
+  uint32_t selectors_hi;
+  asm("dp2a.lo.u32.u32 %0, %1, %2, 0;" : "=r"(selectors_hi) : "r"(selectors), "r"(sel256));
+  const uint32_t mag_lo = prmt_b32(table_lo, table_hi, selectors);
+  const uint32_t mag_hi = prmt_b32(table_lo, table_hi, selectors_hi);
+  return {lop3_and_or(packed << 4, 0x80808080u, mag_lo),
+          lop3_and_or(packed, 0x80808080u, mag_hi)};
 }
 
 // One logical N64 panel for the calling warpgroup, across the complete K128.
@@ -175,11 +184,11 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
       if constexpr (kVectorScales) {
         const uint32_t word = (plane == 0 ? scale_words.x : scale_words.y);
         if constexpr (half == 0) {
-          scale0 = word & 255u;
-          scale1 = __byte_perm(word, 0u, 0x4441u);
+          scale0 = __dp4a(word, 0x00000001u, 0u);
+          scale1 = __dp4a(word, 0x00000100u, 0u);
         } else {
-          scale0 = __byte_perm(word, 0u, 0x4442u);
-          scale1 = word >> 24;
+          scale0 = __dp4a(word, 0x00010000u, 0u);
+          scale1 = __dp4a(word, 0x01000000u, 0u);
         }
       } else {
         // Keep the scale lifetime local to this K32 slice.
@@ -188,8 +197,9 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
                      : "=h"(scale_pair_value)
                      : "r"(scale_address + ik * 2)
                      : "memory");
-        scale0 = scale_pair_value & 255u;
-        scale1 = scale_pair_value >> 8;
+        const uint32_t pair_u32 = scale_pair_value;
+        scale0 = __dp4a(pair_u32, 0x00000001u, 0u);
+        scale1 = __dp4a(pair_u32, 0x00000100u, 0u);
       }
       const uint2 first = decode_fp4x8(words[half * 2], scale0);
       const uint2 second = decode_fp4x8(words[half * 2 + 1], scale1);
