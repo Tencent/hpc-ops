@@ -348,3 +348,82 @@ def test_fuse_moe_blockwise_fp8(
     torch.cuda.synchronize()
 
     assert allclose(gt.to(torch.float32), my.to(torch.float32), rtol=0.01, atol=0.01)
+
+
+@pytest.mark.parametrize("num_tokens", [128, 256, 1024])
+@pytest.mark.parametrize("size_ep", [1, 4])
+@pytest.mark.parametrize("chain_len", [2, 4])
+def test_fuse_moe_blockwise_fp8_chained_cuda_graph(num_tokens, size_ep, chain_len):
+    dtype = torch.float8_e4m3fn
+    num_topk = 8
+    hidden_size = 512
+    intermediate_size = 512
+    num_expert = 128
+    rank_ep = 0
+    num_expert_local = num_expert // size_ep
+
+    gate_up_weight = torch.randn(
+        (num_expert_local, intermediate_size * 2, hidden_size),
+        dtype=torch.float,
+        device="cuda",
+    ).to(dtype)
+    gate_up_weight_scale = torch.randn(
+        (num_expert_local, intermediate_size * 2 // 128, (hidden_size // 128 + 3) // 4 * 4),
+        dtype=torch.float,
+        device="cuda",
+    )
+    down_weight = torch.randn(
+        (num_expert_local, hidden_size, intermediate_size),
+        dtype=torch.float,
+        device="cuda",
+    ).to(dtype)
+    down_weight_scale = torch.randn(
+        (num_expert_local, hidden_size // 128, (intermediate_size // 128 + 3) // 4 * 4),
+        dtype=torch.float,
+        device="cuda",
+    )
+
+    links = []
+    for _ in range(chain_len):
+        topk_ids = torch.multinomial(
+            torch.ones((num_tokens, num_expert), dtype=torch.float, device="cuda"),
+            num_topk,
+            replacement=False,
+        ).to(torch.int32)
+        topk_ids, _ = torch.sort(topk_ids, dim=1)
+        topk_scale = torch.rand((num_tokens, num_topk), dtype=torch.float, device="cuda")
+        topk_scale = topk_scale / topk_scale.sum(dim=1, keepdim=True)
+        x = (torch.randn((num_tokens, hidden_size), dtype=torch.float, device="cuda") / 100).to(
+            dtype
+        )
+        x_scale = torch.randn((num_tokens, hidden_size // 128), dtype=torch.float, device="cuda")
+        links.append((x, x_scale, topk_ids, topk_scale))
+
+    def run_link(link):
+        x, x_scale, topk_ids, topk_scale = link
+        return hpc.fuse_moe_blockwise_fp8(
+            x,
+            x_scale,
+            gate_up_weight,
+            gate_up_weight_scale,
+            down_weight,
+            down_weight_scale,
+            topk_ids,
+            topk_scale,
+            rank_ep,
+            num_expert,
+        )
+
+    refs = [run_link(link).clone() for link in links]
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outs = [run_link(link) for link in links]
+
+    for _ in range(5):
+        graph.replay()
+        torch.cuda.synchronize()
+        for out, ref in zip(outs, refs):
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16))

@@ -300,11 +300,11 @@ __global__ void __launch_bounds__(384, 1)
         shm_tiles[iwave * warp_count + iwarp] = task;
       }
       int igroup = task.z;
-      tma_descriptor_fence_acquire(td_xy + igroup * 2);
-      tma_descriptor_fence_acquire(td_xy + igroup * 2 + 1);
       if (igroup < 0) {
         break;
       }
+      tma_descriptor_fence_acquire(td_xy + igroup * 2);
+      tma_descriptor_fence_acquire(td_xy + igroup * 2 + 1);
       iwarp_block += gridDim.x * warp_count;
       iwave++;
     }
@@ -312,10 +312,20 @@ __global__ void __launch_bounds__(384, 1)
     for (int i = idx; i < num_group; i += blockDim.x) {
       shm_tiles[i] = tiles_ptr[i];
     }
+    int warp_count = blockDim.x / 32;
+    for (int i = iwarp; i < num_group; i += warp_count) {
+      tma_descriptor_fence_acquire(td_xy + i * 2);
+      tma_descriptor_fence_acquire(td_xy + i * 2 + 1);
+    }
   } else if constexpr (kTaskLoopPolicy == 2) {
     total_m = cu_tiles_ptr[num_group];
     for (int i = idx; i < (num_group + 1); i += blockDim.x) {
       shm_tiles[i] = cu_tiles_ptr[i];
+    }
+    int warp_count = blockDim.x / 32;
+    for (int i = iwarp; i < num_group; i += warp_count) {
+      tma_descriptor_fence_acquire(td_xy + i * 2);
+      tma_descriptor_fence_acquire(td_xy + i * 2 + 1);
     }
   }
 
@@ -638,11 +648,11 @@ __global__ void __launch_bounds__(384, 1)
         shm_tiles[iwave * warp_count + iwarp] = task;
       }
       int igroup = task.z;
-      tma_descriptor_fence_acquire(td_xy + igroup * 2);
-      tma_descriptor_fence_acquire(td_xy + igroup * 2 + 1);
       if (igroup < 0) {
         break;
       }
+      tma_descriptor_fence_acquire(td_xy + igroup * 2);
+      tma_descriptor_fence_acquire(td_xy + igroup * 2 + 1);
       iwarp_block += gridDim.x * warp_count;
       iwave++;
     }
@@ -650,10 +660,20 @@ __global__ void __launch_bounds__(384, 1)
     for (int i = idx; i < num_group; i += blockDim.x) {
       shm_tiles[i] = tiles_ptr[i];
     }
+    int warp_count = blockDim.x / 32;
+    for (int i = iwarp; i < num_group; i += warp_count) {
+      tma_descriptor_fence_acquire(td_xy + i * 2);
+      tma_descriptor_fence_acquire(td_xy + i * 2 + 1);
+    }
   } else if constexpr (kTaskLoopPolicy == 2) {
     total_m = cu_tiles_ptr[num_group];
     for (int i = idx; i < (num_group + 1); i += blockDim.x) {
       shm_tiles[i] = cu_tiles_ptr[i];
+    }
+    int warp_count = blockDim.x / 32;
+    for (int i = iwarp; i < num_group; i += warp_count) {
+      tma_descriptor_fence_acquire(td_xy + i * 2);
+      tma_descriptor_fence_acquire(td_xy + i * 2 + 1);
     }
   }
 
