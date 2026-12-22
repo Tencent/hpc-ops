@@ -2,7 +2,7 @@
 
 import torch
 from torch import Tensor
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 def count_and_gather(
@@ -325,6 +325,72 @@ def fuse_moe_mxfp8(
     )
 
 
+def fuse_moe_w4a8(
+    x: Tensor,
+    w13: Tensor,
+    s13: Tensor,
+    ss13: Tensor,
+    w2: Tensor,
+    s2: Tensor,
+    ss2: Tensor,
+    topk_ids: Tensor,
+    topk_weights: Tensor,
+    output: Optional[Tensor] = None,
+    *,
+    swiglu_limit: Optional[float] = None,
+) -> Tensor:
+    """Run single-GPU SM90 W4A8 fused MoE.
+
+    Args:
+        x: BF16 activations, [M, H].
+        w13: Packed int32 gate-up weights from ``prepare_w4a8_weights``, [E, H//64, 16*I].
+        s13: Gate-up relative scales, uint8, [E, H//32, 2*I].
+        ss13: Gate-up common scales, float32, [E, 2*I], in gate-then-up order.
+        w2: Packed int32 down weights from ``prepare_w4a8_weights``, [E, I//64, 8*H].
+        s2: Down relative scales, uint8, [E, I//32, H].
+        ss2: Down common scales, float32, [E, H].
+        topk_ids: Expert IDs in [0, E), int32, [M, K].
+        topk_weights: Routing weights, float32, [M, K].
+        output: Optional BF16 [M, H] buffer written and returned by the operator.
+        swiglu_limit: Optional positive clamp bound. The gate is capped above, and
+            the up projection is clamped to [-swiglu_limit, swiglu_limit].
+
+    Returns:
+        BF16 tensor [M, H].
+
+    Note:
+        H and I are positive multiples of 256, E is in [1, 512], and
+        1 <= K <= min(16, E).
+    """
+    if output is None:
+        return torch.ops.hpc.fuse_moe_w4a8.default(
+            x,
+            w13,
+            s13,
+            ss13,
+            w2,
+            s2,
+            ss2,
+            topk_ids,
+            topk_weights,
+            swiglu_limit,
+        )
+    torch.ops.hpc.fuse_moe_w4a8.out(
+        x,
+        w13,
+        s13,
+        ss13,
+        w2,
+        s2,
+        ss2,
+        topk_ids,
+        topk_weights,
+        output,
+        swiglu_limit,
+    )
+    return output
+
+
 @torch.library.register_fake("hpc::count_and_gather")
 def count_and_gather_fake(
     x, topk_ids, num_expert, rank_ep, intermediate_size, num_seq_per_group_avg
@@ -459,3 +525,15 @@ def fuse_moe_mxfp8_fake(
         if output is not None
         else torch.empty((x.shape[0], x.shape[1]), dtype=torch.bfloat16, device=x.device)
     )
+
+
+@torch.library.register_fake("hpc::fuse_moe_w4a8")
+def fuse_moe_w4a8_fake(x, w13, s13, ss13, w2, s2, ss2, topk_ids, topk_weights, swiglu_limit=None):
+    return x.new_empty(x.shape, dtype=torch.bfloat16)
+
+
+@torch.library.register_fake("hpc::fuse_moe_w4a8.out")
+def _fuse_moe_w4a8_out_fake(
+    x, w13, s13, ss13, w2, s2, ss2, topk_ids, topk_weights, output, swiglu_limit=None
+):
+    return None
