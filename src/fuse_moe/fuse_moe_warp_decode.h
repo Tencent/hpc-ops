@@ -26,7 +26,7 @@ void down_async(const void* buffer, const void* weight, const float* buffer_scal
                 const void* shared_output, void* out, int batch_size, int hidden, int inter,
                 int num_experts, int topk, int expert_start, cudaStream_t stream);
 
-// Inline BF16 activation quantization; selected only for inter=128 or 256.
+// Inline BF16 activation quantization; selected for inter=128, 256, or 512.
 void down_bf16_async(const void* buffer, const void* weight, const float* weight_scale,
                      const int* topk_ids, const float* topk_scale, const void* shared_output,
                      void* out, int batch_size, int hidden, int inter, int num_experts, int topk,

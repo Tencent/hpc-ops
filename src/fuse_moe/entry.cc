@@ -278,13 +278,20 @@ constexpr int kWarpDecodeScaleGroup = 128;
 
 bool is_warp_decode_shape(int64_t hidden, int64_t inter, int64_t experts, int64_t topk) {
   if (experts == 256 && topk == 8) {
-    return (hidden == 2048 || hidden == 3072) && (inter == 256 || inter == 512);
+    return ((hidden == 2048 || hidden == 3072) && (inter == 256 || inter == 512)) ||
+           (hidden == 6144 && inter == 256);
   }
   if (experts == 512 && topk == 10) {
     return (hidden == 2048 && (inter == 256 || inter == 512)) ||
            (hidden == 4096 && (inter == 128 || inter == 256));
   }
   return false;
+}
+
+// Inline BF16->FP8 quantization in down_bf16_async for inter=128/256 (B<=8)
+// and inter=512 (B<=4); inter=512 (B>4) uses PDL-chained quantize_async -> down_async.
+bool should_fuse_warp_decode_quant(int64_t batch_size, int64_t inter) {
+  return (batch_size <= 8 && (inter == 128 || inter == 256)) || (batch_size <= 4 && inter == 512);
 }
 
 // Common tensor checks run in the public entries before decode is selected.
@@ -439,11 +446,7 @@ torch::Tensor fuse_moe_warp_decode_entry(
                               : torch::empty({batch_size, hidden}, options.dtype(at::kBFloat16));
   if (batch_size == 0) return y;
 
-  // Keep the standalone warp_decode rounding boundaries and measured policy.
-  // HPC's TMA backend has different activation and per-expert BF16 boundaries.
-  // The narrow 397B TP8 path also benefits from inline quantization at B=2.
-  const bool fuse_quant = (batch_size == 1 && inter == 256 && (hidden == 2048 || hidden == 3072)) ||
-                          (batch_size <= 2 && inter == 128 && hidden == 4096 && topk == 10);
+  const bool fuse_quant = should_fuse_warp_decode_quant(batch_size, inter);
   const int expert_start = rank_ep * local_experts;
   const int num_tokens = batch_size;
   const int hidden_size = hidden;
@@ -769,7 +772,7 @@ torch::Tensor fuse_moe_blockwise_entry(
 
   // SM90 blockwise FP8 decode, batch 0-8:
   // Qwen3.5/3.6-35B-A3B TP1/TP2; Qwen3.5-122B-A10B TP2/TP4;
-  // Qwen3.5-397B-A17B TP4/TP8; Qwen3-Next-80B-A3B TP1/TP2.
+  // Qwen3.5-397B-A17B TP4/TP8; Qwen3-Next-80B-A3B TP1/TP2; Hy4 TP8.
   if (x.is_cuda() && x.dim() == 2 && gate_up_weight.dim() == 3 && topk_ids.dim() == 2 &&
       get_sm_arch() == 90 && x.size(0) <= 8 &&
       is_warp_decode_shape(x.size(1), gate_up_weight.size(1) / 2, num_expert_total,

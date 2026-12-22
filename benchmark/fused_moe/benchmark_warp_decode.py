@@ -236,8 +236,9 @@ def metadata(args):
         "hpc/fuse_moe.py",
         "src/fuse_moe/entry.cc",
         "src/fuse_moe/fuse_moe_warp_decode.h",
-        "src/fuse_moe/sm90/warp_decode/gate_up.cu",
-        "src/fuse_moe/sm90/warp_decode/down.cu",
+        "src/fuse_moe/sm90/warp_decode/common.cuh",
+        "src/fuse_moe/sm90/warp_decode/blockwise_gate_up.cu",
+        "src/fuse_moe/sm90/warp_decode/blockwise_down.cu",
         str(Path(__file__).resolve().relative_to(ROOT)),
     ]
     package = Path(hpc.__file__).resolve().parent

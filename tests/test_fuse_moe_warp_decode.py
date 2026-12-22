@@ -26,6 +26,7 @@ CASES = [
     ("qwen35_397b_tp8", 4096, 128, 512, 10),
     ("qwen3_next_80b_tp1", 2048, 512, 512, 10),
     ("qwen3_next_80b_tp2", 2048, 256, 512, 10),
+    ("hy4_tp8", 6144, 256, 256, 8),
 ]
 pytestmark = pytest.mark.skipif(hpc.__loaded_arch__ != 90, reason="SM90 decode backend")
 
