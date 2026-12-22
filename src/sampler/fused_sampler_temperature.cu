@@ -79,12 +79,12 @@ __device__ __forceinline__ bool take_other(float other_score, int other_tok, flo
 // unmasked, else that vocab id's post-temperature logit is treated as -inf.
 // ============================================================================
 
-template <typename DType, int kVocabSize, int kThreadsPerBlock, bool kHasExternalGumbel,
-          bool kHasDraftMask>
+template <typename DType, int kThreadsPerBlock, bool kHasExternalGumbel, bool kHasDraftMask>
 __global__ __launch_bounds__(kThreadsPerBlock, 2) void fused_sampler_temperature_kernel(
     int32_t* token_ids_out,          // [B, 1]
     const DType* logits,             // base pointer, row stride = logits_row_stride
-    int logits_row_stride,           // >= kVocabSize
+    int vocab_size,                  // > 0
+    int logits_row_stride,           // >= vocab_size
     const float* temperature_arr,    // nullable [B]
     float temperature_val,           //
     const float* gumbel_noise,       // nullable [B, V]
@@ -92,7 +92,7 @@ __global__ __launch_bounds__(kThreadsPerBlock, 2) void fused_sampler_temperature
     float* scratch_score,            // [B * scratch_stride]
     int32_t* scratch_tok,            // [B * scratch_stride]
     int32_t* counter,                // [B], cache invariant: zero on entry
-    int n_blocks_per_row,            // dynamic N from launcher (∈ [kNMin, scratch_stride])
+    int n_blocks_per_row,            // dynamic N from launcher (∈ [1, scratch_stride])
     int scratch_stride,              // row stride for scratch (= max N supported = SM count)
     uint64_t rng_seed,               //
     uint64_t rng_base_offset) {      // per-launch base offset from host counter
@@ -107,12 +107,14 @@ __global__ __launch_bounds__(kThreadsPerBlock, 2) void fused_sampler_temperature
   const int ilane = tid % kWarpSize;
 
   // Per-block vocab slice. Round cols_per_block UP to a multiple of
-  // kItemsPerThread (4) so each thread's 16B vec load stays aligned.
-  constexpr int kItemsPerThread = 4;  // 16B vec
-  const int cols_raw = (kVocabSize + n_blocks_per_row - 1) / n_blocks_per_row;
+  // kItemsPerThread (4) so each thread's vectorized load stays aligned when
+  // the row base pointer is aligned.
+  constexpr int kItemsPerThread = 4;  // 16B (fp32) / 8B (bf16) vec
+  const int cols_raw = static_cast<int>((static_cast<int64_t>(vocab_size) + n_blocks_per_row - 1) /
+                                        n_blocks_per_row);
   const int cols_per_block = (cols_raw + kItemsPerThread - 1) / kItemsPerThread * kItemsPerThread;
   const int col_lo = bid * cols_per_block;
-  const int col_hi = min(col_lo + cols_per_block, kVocabSize);
+  const int col_hi = min(col_lo + cols_per_block, vocab_size);
 
   // ---- Resolve per-batch temperature.
   const float t = temperature_arr ? temperature_arr[ibatch] : temperature_val;
@@ -127,22 +129,24 @@ __global__ __launch_bounds__(kThreadsPerBlock, 2) void fused_sampler_temperature
   }
 
   const DType* row = logits + static_cast<int64_t>(ibatch) * logits_row_stride;
+  const bool row_vec_aligned =
+      (reinterpret_cast<uintptr_t>(row) & (sizeof(DType) * kItemsPerThread - 1)) == 0;
   const float* gumbel_row =
-      kHasExternalGumbel ? (gumbel_noise + static_cast<int64_t>(ibatch) * kVocabSize) : nullptr;
+      kHasExternalGumbel ? (gumbel_noise + static_cast<int64_t>(ibatch) * vocab_size) : nullptr;
 
   // ---- Resolve per-row draft mask (at most one masked token per row).
   __shared__ int32_t s_mask_tok;
   if constexpr (kHasDraftMask) {
     if (tid == 0) {
       int64_t tok = draft_token_ids[ibatch];
-      // -1 / out-of-range → no mask (kVocabSize is unreachable by `col`).
-      s_mask_tok = (tok >= 0 && tok < static_cast<int64_t>(kVocabSize))
+      // -1 / out-of-range → no mask (vocab_size is unreachable by `col`).
+      s_mask_tok = (tok >= 0 && tok < static_cast<int64_t>(vocab_size))
                        ? static_cast<int32_t>(tok)
-                       : static_cast<int32_t>(kVocabSize);
+                       : static_cast<int32_t>(vocab_size);
     }
     __syncthreads();
   }
-  const int32_t reg_mask = kHasDraftMask ? s_mask_tok : static_cast<int32_t>(kVocabSize);
+  const int32_t reg_mask = kHasDraftMask ? s_mask_tok : static_cast<int32_t>(vocab_size);
 
   // ---- Phase 1: streaming scan over [col_lo, col_hi), per-thread argmax.
   float best_score = kNegInf;
@@ -161,7 +165,7 @@ __global__ __launch_bounds__(kThreadsPerBlock, 2) void fused_sampler_temperature
     }
 
     float tmp[kItemsPerThread];
-    const bool full_in_bounds = (col_base + kItemsPerThread) <= col_hi;
+    const bool full_in_bounds = row_vec_aligned && ((col_base + kItemsPerThread) <= col_hi);
     if (full_in_bounds) {
       load_as_float_local<DType, kItemsPerThread>(row + col_base, tmp);
     } else {
@@ -269,8 +273,9 @@ __global__ __launch_bounds__(kThreadsPerBlock, 2) void fused_sampler_temperature
   //              last block.
   __shared__ int s_prev;
   if (tid == 0) {
-    scratch_score[ibatch * scratch_stride + bid] = s_block_score;
-    scratch_tok[ibatch * scratch_stride + bid] = s_block_tok;
+    int64_t scratch_idx = static_cast<int64_t>(ibatch) * scratch_stride + bid;
+    scratch_score[scratch_idx] = s_block_score;
+    scratch_tok[scratch_idx] = s_block_tok;
     __threadfence();                          // release scratch before counter increment
     s_prev = atomicAdd(&counter[ibatch], 1);  // 0..N-1; N-1 is the last block
   }
@@ -285,8 +290,9 @@ __global__ __launch_bounds__(kThreadsPerBlock, 2) void fused_sampler_temperature
   float my_s = kNegInf;
   int my_t = -1;
   if (tid < n_blocks_per_row) {  // n_blocks_per_row ≤ scratch_stride ≤ kThreadsPerBlock
-    my_s = scratch_score[ibatch * scratch_stride + tid];
-    my_t = scratch_tok[ibatch * scratch_stride + tid];
+    int64_t scratch_idx = static_cast<int64_t>(ibatch) * scratch_stride + tid;
+    my_s = scratch_score[scratch_idx];
+    my_t = scratch_tok[scratch_idx];
   }
 
   // Warp butterfly.
@@ -328,26 +334,21 @@ __global__ __launch_bounds__(kThreadsPerBlock, 2) void fused_sampler_temperature
 }  // namespace kernels
 
 // ============================================================================
-// Launcher: runtime dispatch over (dtype, vocab_size, kHasExternalGumbel,
-// kHasDraftMask).
+// Launcher: runtime dispatch over (dtype, kHasExternalGumbel, kHasDraftMask).
 // ============================================================================
 namespace {
 
 constexpr int kThreadsPerBlock = 256;
 constexpr int kItemsPerThread = 4;                           // matches kernel-side vec width
 constexpr int kStride = kThreadsPerBlock * kItemsPerThread;  // cols swept per iter
-constexpr int kVocabSizeMax = 120832;                        // largest supported vocab
-// kNMin: smallest N keeping per-block iters ≤ kMaxItersPerBlock (the cap with
-// 0 register spill on the cluster prototype).
+// Target per-block iteration cap; keeps per-block work bounded at large B/V
+// and keeps Philox draws per thread within a single default offset step.
 constexpr int kMaxItersPerBlock = 16;
-constexpr int kNMin =
-    (kVocabSizeMax + kStride * kMaxItersPerBlock - 1) / (kStride * kMaxItersPerBlock);
+constexpr int kNMinFloor = 8;
 
-// Shared per-launch Philox advance (sampler_rng.cuh). Assert it covers a
-// thread's max draws per launch.
 static_assert(::hpc::sampler::rng::kPerLaunchOffsetIncrement >=
                   static_cast<uint64_t>(kMaxItersPerBlock * kItemsPerThread),
-              "Philox offset advance must cover all per-thread draws per launch");
+              "Default Philox offset advance must cover kMaxItersPerBlock draws");
 
 // Per-device workspace, lazily grown 2×. Counter is zero-initialized on
 // (re)alloc; the kernel maintains counter[*] == 0 across launches via per-row
@@ -432,25 +433,38 @@ WorkspaceCache* acquire_workspace(int device_id, int batch_size, int n_max_per_r
   return &c;
 }
 
-// Pick N blocks per row: ceil(SMs / B) clamped to [kNMin, n_max_per_row].
-inline int pick_n_blocks_per_row(int batch_size, int n_max_per_row) {
-  int n = (n_max_per_row + batch_size - 1) / batch_size;
-  if (n < kNMin) {
-    n = kNMin;
+// Pick N blocks per row: ceil(SMs / B) clamped to [n_min(V), n_upper(V)].
+inline int pick_n_blocks_per_row(int batch_size, int n_max_per_row, int vocab_size) {
+  const int64_t max_useful =
+      (static_cast<int64_t>(vocab_size) + kItemsPerThread - 1) / kItemsPerThread;
+  const int n_upper = std::min(n_max_per_row, static_cast<int>(std::max<int64_t>(1, max_useful)));
+  const int64_t target_elems = static_cast<int64_t>(kStride) * kMaxItersPerBlock;
+  int n_min =
+      static_cast<int>((static_cast<int64_t>(vocab_size) + target_elems - 1) / target_elems);
+  if (n_min < kNMinFloor) {
+    n_min = kNMinFloor;
   }
-  if (n > n_max_per_row) {
-    n = n_max_per_row;
+  if (n_min > n_upper) {
+    n_min = n_upper;
+  }
+  int n = (n_max_per_row + batch_size - 1) / batch_size;
+  if (n < n_min) {
+    n = n_min;
+  }
+  if (n > n_upper) {
+    n = n_upper;
   }
   return n;
 }
 
-template <typename DType, int kVocabSize, bool kHasExternalGumbel, bool kHasDraftMask>
-void launch_kernel(int32_t* token_ids_out, const void* logits_ptr, int logits_row_stride,
-                   const float* temperature_arr, float temperature_val, const float* gumbel_noise,
-                   const int64_t* draft_token_ids, float* scratch_score, int32_t* scratch_tok,
-                   int32_t* counter, int batch_size, int n_blocks_per_row, int scratch_stride,
-                   uint64_t rng_seed, uint64_t rng_base_offset, cudaStream_t stream) {
-  auto kernel = kernels::fused_sampler_temperature_kernel<DType, kVocabSize, kThreadsPerBlock,
+template <typename DType, bool kHasExternalGumbel, bool kHasDraftMask>
+void launch_kernel(int32_t* token_ids_out, const void* logits_ptr, int vocab_size,
+                   int logits_row_stride, const float* temperature_arr, float temperature_val,
+                   const float* gumbel_noise, const int64_t* draft_token_ids, float* scratch_score,
+                   int32_t* scratch_tok, int32_t* counter, int batch_size, int n_blocks_per_row,
+                   int scratch_stride, uint64_t rng_seed, uint64_t rng_base_offset,
+                   cudaStream_t stream) {
+  auto kernel = kernels::fused_sampler_temperature_kernel<DType, kThreadsPerBlock,
                                                           kHasExternalGumbel, kHasDraftMask>;
 
   // No per-launch counter memset: the counter==0 invariant is maintained by the
@@ -459,9 +473,9 @@ void launch_kernel(int32_t* token_ids_out, const void* logits_ptr, int logits_ro
   dim3 grid(n_blocks_per_row, batch_size);
   dim3 block(kThreadsPerBlock);
   kernel<<<grid, block, 0, stream>>>(
-      token_ids_out, reinterpret_cast<const DType*>(logits_ptr), logits_row_stride, temperature_arr,
-      temperature_val, gumbel_noise, draft_token_ids, scratch_score, scratch_tok, counter,
-      n_blocks_per_row, scratch_stride, rng_seed, rng_base_offset);
+      token_ids_out, reinterpret_cast<const DType*>(logits_ptr), vocab_size, logits_row_stride,
+      temperature_arr, temperature_val, gumbel_noise, draft_token_ids, scratch_score, scratch_tok,
+      counter, n_blocks_per_row, scratch_stride, rng_seed, rng_base_offset);
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
     throw std::runtime_error(std::string("fused_sampler_temperature: kernel launch failed: ") +
@@ -482,14 +496,16 @@ void fused_sampler_temperature_async(int32_t* token_ids_out, const void* logits_
                                      const float* gumbel_noise_ptr,
                                      const int64_t* draft_token_ids_ptr, int batch_size,
                                      int vocab_size, uint64_t rng_seed, cudaStream_t stream) {
+  if (vocab_size <= 0) {
+    throw std::invalid_argument("fused_sampler_temperature: vocab_size must be > 0, got " +
+                                std::to_string(vocab_size));
+  }
+  if (batch_size == 0) {
+    return;
+  }
+
   const bool has_external_gumbel = (gumbel_noise_ptr != nullptr);
   const bool has_draft_mask = (draft_token_ids_ptr != nullptr);
-
-  // Advance the global counter to obtain a unique RNG offset for this launch.
-  uint64_t rng_base_offset = 0;
-  if (!has_external_gumbel) {
-    rng_base_offset = ::hpc::sampler::rng::next_launch_offset();
-  }
 
   // n_max_per_row = SM count, also the upper clamp on N. The last-block reduce
   // loads N partials with `if (tid < N)`, so require N ≤ kThreadsPerBlock.
@@ -497,7 +513,20 @@ void fused_sampler_temperature_async(int32_t* token_ids_out, const void* logits_
   if (n_max_per_row > kThreadsPerBlock) {
     throw std::runtime_error("fused_sampler_temperature: device SM count exceeds kThreadsPerBlock");
   }
-  const int n_blocks_per_row = pick_n_blocks_per_row(batch_size, n_max_per_row);
+  const int n_blocks_per_row = pick_n_blocks_per_row(batch_size, n_max_per_row, vocab_size);
+
+  // Advance the global counter by enough Philox offsets to cover every
+  // per-thread draw in this launch (handles arbitrarily large vocab_size).
+  uint64_t rng_base_offset = 0;
+  if (!has_external_gumbel) {
+    const int64_t cols_raw =
+        (static_cast<int64_t>(vocab_size) + n_blocks_per_row - 1) / n_blocks_per_row;
+    const int64_t cols_per_block =
+        (cols_raw + kItemsPerThread - 1) / kItemsPerThread * kItemsPerThread;
+    const int64_t iters = (cols_per_block + kStride - 1) / kStride;
+    const uint64_t max_draws_per_thread = static_cast<uint64_t>(iters) * kItemsPerThread;
+    rng_base_offset = ::hpc::sampler::rng::next_launch_offset(max_draws_per_thread);
+  }
 
   int device_id = -1;
   if (cudaGetDevice(&device_id) != cudaSuccess) {
@@ -508,48 +537,36 @@ void fused_sampler_temperature_async(int32_t* token_ids_out, const void* logits_
   int32_t* scratch_tok = ws->scratch_tok;
   int32_t* counter = ws->counter;
 
-  auto launch = [&](auto dtype_tag, auto vocab_tag, auto gumbel_tag, auto mask_tag) {
+  auto launch = [&](auto dtype_tag, auto gumbel_tag, auto mask_tag) {
     using DType = typename decltype(dtype_tag)::type;
-    constexpr int kVocabSize = decltype(vocab_tag)::value;
     constexpr bool kHasExternalGumbel = decltype(gumbel_tag)::value;
     constexpr bool kHasDraftMask = decltype(mask_tag)::value;
-    launch_kernel<DType, kVocabSize, kHasExternalGumbel, kHasDraftMask>(
-        token_ids_out, logits_ptr, logits_row_stride, temperature_arr, temperature_val,
+    launch_kernel<DType, kHasExternalGumbel, kHasDraftMask>(
+        token_ids_out, logits_ptr, vocab_size, logits_row_stride, temperature_arr, temperature_val,
         gumbel_noise_ptr, draft_token_ids_ptr, scratch_score, scratch_tok, counter, batch_size,
         n_blocks_per_row, n_max_per_row, rng_seed, rng_base_offset, stream);
   };
 
-  auto dispatch_mask = [&](auto dtype_tag, auto vocab_tag, auto gumbel_tag) {
+  auto dispatch_mask = [&](auto dtype_tag, auto gumbel_tag) {
     if (has_draft_mask) {
-      launch(dtype_tag, vocab_tag, gumbel_tag, std::true_type{});
+      launch(dtype_tag, gumbel_tag, std::true_type{});
     } else {
-      launch(dtype_tag, vocab_tag, gumbel_tag, std::false_type{});
+      launch(dtype_tag, gumbel_tag, std::false_type{});
     }
   };
 
-  auto dispatch_gumbel = [&](auto dtype_tag, auto vocab_tag) {
+  auto dispatch_gumbel = [&](auto dtype_tag) {
     if (has_external_gumbel) {
-      dispatch_mask(dtype_tag, vocab_tag, std::true_type{});
+      dispatch_mask(dtype_tag, std::true_type{});
     } else {
-      dispatch_mask(dtype_tag, vocab_tag, std::false_type{});
-    }
-  };
-
-  auto dispatch_vocab = [&](auto dtype_tag) {
-    switch (vocab_size) {
-      case 120832:
-        dispatch_gumbel(dtype_tag, std::integral_constant<int, 120832>{});
-        break;
-      default:
-        throw std::invalid_argument("fused_sampler_temperature: unsupported vocab_size=" +
-                                    std::to_string(vocab_size) + " (supported: {120832})");
+      dispatch_mask(dtype_tag, std::false_type{});
     }
   };
 
   if (logits_dtype == 0) {
-    dispatch_vocab(type_tag<float>{});
+    dispatch_gumbel(type_tag<float>{});
   } else if (logits_dtype == 1) {
-    dispatch_vocab(type_tag<__nv_bfloat16>{});
+    dispatch_gumbel(type_tag<__nv_bfloat16>{});
   } else {
     throw std::invalid_argument(
         "fused_sampler_temperature: logits_dtype must be 0 (fp32) or 1 (bf16)");

@@ -9,7 +9,7 @@
 //      softmax/topp/Gumbel-max sample, write token + penalty bit.
 //
 //   N = blocks-per-batch (runtime), Nmax = min(1024/K, 32) compile-time cap.
-//   Template axes: DType, kVocabSize, kMaxTopK{32,64}, kSoftmaxPolicy, kHasTopP.
+//   Template axes: DType, kMaxTopK{32,64}, kSoftmaxPolicy, kHasTopP.
 //   Optional features disabled by null/zero: rp, temperature, topk, gumbel_noise.
 
 #include <cuda.h>
@@ -66,16 +66,17 @@ __device__ __forceinline__ void load_4_as_float(const DType* gmem, float* out) {
   }
 }
 
-template <typename DType, int kVocabSize>
+template <typename DType>
 __device__ __forceinline__ void load_logits_safe(const DType* logits_batch, int col_base,
+                                                 int vocab_size, bool row_vec_aligned,
                                                  float* vals) {
-  if (col_base + kItemsPerThread <= kVocabSize) {
+  if (row_vec_aligned && col_base + kItemsPerThread <= vocab_size) {
     load_4_as_float<DType>(logits_batch + col_base, vals);
   } else {
 #pragma unroll
     for (int i = 0; i < kItemsPerThread; i++) {
       int col = col_base + i;
-      if (col < kVocabSize) {
+      if (col < vocab_size) {
         if constexpr (std::is_same_v<DType, float>) {
           vals[i] = logits_batch[col];
         } else {
@@ -158,16 +159,16 @@ __device__ __forceinline__ float block_reduce_sum_smem(float v, float* warp_scra
 // K1: single vocab pass → rp+temp → online max(+sum, BEFORE_TOPK only) →
 // per-block BlockRadixSort top-K. grid=(N,B); loop count derives from runtime N.
 // ---------------------------------------------------------------------------
-template <typename DType, int kVocabSize, int kMaxTopK, int kSoftmaxPolicy>
+template <typename DType, int kMaxTopK, int kSoftmaxPolicy>
 __global__ __launch_bounds__(kThreadsPerBlock) void fused_scan_topk_kernel(
     float* mid_logits,    // [B, Nmax, kMaxTopK]
     int* mid_tokens,      // [B, Nmax, kMaxTopK]
     float* partial_max,   // [B, Nmax]
     float* partial_sum,   // [B, Nmax]
     const DType* logits,  // [B, V] with stride
-    int logits_row_stride, const uint8_t* penalty_mask, const int32_t* slot_id, const float* rp_arr,
-    float rp_val, const float* temp_arr, float temp_val, int penalty_row_bytes,
-    int n_blocks_per_row,  // dynamic N (∈ [kNMin, Nmax])
+    int vocab_size, int logits_row_stride, const uint8_t* penalty_mask, const int32_t* slot_id,
+    const float* rp_arr, float rp_val, const float* temp_arr, float temp_val, int penalty_row_bytes,
+    int n_blocks_per_row,  // dynamic N (∈ [1, Nmax])
     int scratch_stride) {  // output row stride = Nmax (compile-time cap)
   const int ibatch = blockIdx.y;
   const int bid = blockIdx.x;
@@ -181,12 +182,17 @@ __global__ __launch_bounds__(kThreadsPerBlock) void fused_scan_topk_kernel(
 
   // --- Per-batch parameters ---
   const DType* logits_batch = logits + static_cast<int64_t>(ibatch) * logits_row_stride;
+  // Every col_base is a multiple of kItemsPerThread (4), so row alignment decides
+  // whether vectorized 4-element loads are aligned for the entire row.
+  const bool row_vec_aligned =
+      (reinterpret_cast<uintptr_t>(logits_batch) & (sizeof(DType) * kItemsPerThread - 1)) == 0;
 
   const float rp = rp_arr ? rp_arr[ibatch] : rp_val;
   const bool rp_active = (rp > 0.f) && (penalty_mask != nullptr) && (slot_id != nullptr);
   const float inv_rp = rp_active ? rcpf_ftz(rp) : 0.f;
   const uint8_t* penalty_row =
-      rp_active ? (penalty_mask + slot_id[ibatch] * penalty_row_bytes) : nullptr;
+      rp_active ? (penalty_mask + static_cast<int64_t>(slot_id[ibatch]) * penalty_row_bytes)
+                : nullptr;
 
   const float t = temp_arr ? temp_arr[ibatch] : temp_val;
   const bool temp_active = (t > 0.f);
@@ -220,7 +226,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void fused_scan_topk_kernel(
 
   // Load loop: runtime-bounded; `#pragma unroll 1` keeps register pressure flat.
   const int elements_per_load_loop = n_blocks_per_row * kLoaderThreads * kItemsPerThread;
-  const int num_load_loops = (kVocabSize + elements_per_load_loop - 1) / elements_per_load_loop;
+  const int num_load_loops = (vocab_size - 1) / elements_per_load_loop + 1;
 
 #pragma unroll 1
   for (int iloop = 0; iloop < num_load_loops; iloop++) {
@@ -229,15 +235,15 @@ __global__ __launch_bounds__(kThreadsPerBlock) void fused_scan_topk_kernel(
                      loader_id * kItemsPerThread;
 
       float vals[kItemsPerThread];
-      load_logits_safe<DType, kVocabSize>(logits_batch, col_base, vals);
+      load_logits_safe<DType>(logits_batch, col_base, vocab_size, row_vec_aligned, vals);
       apply_rp_temp(vals, col_base, rp_active, rp, inv_rp, penalty_row, temp_active, inv_t,
-                    kVocabSize);
+                    vocab_size);
 
       // Populate thread data for sort
 #pragma unroll
       for (int i = 0; i < kItemsPerThread; i++) {
         int col = col_base + i;
-        if (col < kVocabSize) {
+        if (col < vocab_size) {
           thread_logits[i] = vals[i];
           thread_tokens[i] = col;
 
@@ -272,14 +278,16 @@ __global__ __launch_bounds__(kThreadsPerBlock) void fused_scan_topk_kernel(
     float corrected = (block_max == kNegInfF) ? 0.f : reduce_sum * expf(reduce_max - block_max);
     float block_sum = block_reduce_sum_smem(corrected, shared.warp_scratch);
     if (tid == 0) {
-      partial_max[ibatch * scratch_stride + bid] = block_max;
-      partial_sum[ibatch * scratch_stride + bid] = block_sum;
+      int64_t partial_idx = static_cast<int64_t>(ibatch) * scratch_stride + bid;
+      partial_max[partial_idx] = block_max;
+      partial_sum[partial_idx] = block_sum;
     }
   }
 
   // --- Write top-K outputs ---
   if (is_keeper) {
-    int dst_base = ibatch * scratch_stride * kMaxTopK + bid * kMaxTopK + tid * kItemsPerThread;
+    int64_t dst_base = static_cast<int64_t>(ibatch) * scratch_stride * kMaxTopK + bid * kMaxTopK +
+                       tid * kItemsPerThread;
 #pragma unroll
     for (int i = 0; i < kItemsPerThread; i++) {
       mid_logits[dst_base + i] = thread_logits[i];
@@ -303,7 +311,8 @@ __global__ void stage2_kernel(int32_t* token_ids_out,    // [B]
                               const float* topp_ptr, float topp_val, const float* gumbel_noise_ptr,
                               int vocab_size, uint8_t* penalty_mask, const int32_t* slot_id,
                               const float* rp_arr, float rp_val, int penalty_row_bytes,
-                              uint64_t rng_seed, uint64_t rng_base_offset, int n_blocks_per_row) {
+                              int64_t penalty_total_bytes, uint64_t rng_seed,
+                              uint64_t rng_base_offset, int n_blocks_per_row) {
   constexpr int kNmax = kMaxBlocksPerBatch<kMaxTopK>;
   constexpr int kThreadsPerBlock2 = kNmax * kMaxTopK;
   const int ibatch = blockIdx.x;
@@ -335,9 +344,10 @@ __global__ void stage2_kernel(int32_t* token_ids_out,    // [B]
     __shared__ float smem_inv_sum;
 
     if (tid < 32) {
-      float pm = (ilane < n_blocks_per_row) ? partial_max[ibatch * kNmax + ilane] : kNegInfF;
+      int64_t partial_idx = static_cast<int64_t>(ibatch) * kNmax + ilane;
+      float pm = (ilane < n_blocks_per_row) ? partial_max[partial_idx] : kNegInfF;
       float gmax = warp_reduce_max_xor(pm);
-      float ps = (ilane < n_blocks_per_row) ? partial_sum[ibatch * kNmax + ilane] : 0.f;
+      float ps = (ilane < n_blocks_per_row) ? partial_sum[partial_idx] : 0.f;
       float corrected = ps * expf(pm - gmax);  // rebase each block's sum to global_max
       float global_sum = warp_reduce_sum_xor(corrected);
       if (ilane == 0) {
@@ -366,7 +376,7 @@ __global__ void stage2_kernel(int32_t* token_ids_out,    // [B]
   float key[1];
   int val[1];
   if (cand_bid < n_blocks_per_row) {
-    int idx_in = ibatch * kNmax * kMaxTopK + tid;
+    int64_t idx_in = static_cast<int64_t>(ibatch) * kNmax * kMaxTopK + tid;
     key[0] = mid_logits[idx_in];
     val[0] = mid_tokens[idx_in];
   } else {
@@ -519,7 +529,7 @@ __global__ void stage2_kernel(int32_t* token_ids_out,    // [B]
       // Gumbel transform from sampler_rng.cuh.
       float g;
       if (gumbel_noise_ptr != nullptr) {
-        g = gumbel_noise_ptr[ibatch * vocab_size + tok];
+        g = gumbel_noise_ptr[static_cast<int64_t>(ibatch) * vocab_size + tok];
       } else {
         g = ::hpc::sampler::rng::gumbel_noise_from_uniform(u_vec[i]);
       }
@@ -566,14 +576,20 @@ __global__ void stage2_kernel(int32_t* token_ids_out,    // [B]
       float rp = rp_arr ? rp_arr[ibatch] : rp_val;
       if (rp > 0.f) {
         int slot = slot_id[ibatch];
-        uint8_t* row = penalty_mask + slot * penalty_row_bytes;
+        uint8_t* row = penalty_mask + static_cast<int64_t>(slot) * penalty_row_bytes;
         int byte_idx = tok >> 3;
         int bit_in_byte = tok & 7;
+        uintptr_t mask_end =
+            reinterpret_cast<uintptr_t>(penalty_mask) + static_cast<uintptr_t>(penalty_total_bytes);
         uintptr_t byte_addr = reinterpret_cast<uintptr_t>(row + byte_idx);
         uintptr_t word_addr = byte_addr & ~uintptr_t{3};
-        int byte_off = static_cast<int>(byte_addr - word_addr);
-        unsigned int bit_mask = (1u << bit_in_byte) << (byte_off * 8);
-        atomicOr(reinterpret_cast<unsigned int*>(word_addr), bit_mask);
+        if (word_addr + sizeof(unsigned int) <= mask_end) {
+          int byte_off = static_cast<int>(byte_addr - word_addr);
+          unsigned int bit_mask = (1u << bit_in_byte) << (byte_off * 8);
+          atomicOr(reinterpret_cast<unsigned int*>(word_addr), bit_mask);
+        } else {
+          row[byte_idx] |= static_cast<uint8_t>(1u << bit_in_byte);
+        }
       }
     }
   }
@@ -615,13 +631,17 @@ struct ScratchBuf {
 // ---------------------------------------------------------------------------
 constexpr int kNMin = 8;
 
-inline int pick_n_blocks_per_row(int batch_size, int sm_count, int n_max) {
+inline int pick_n_blocks_per_row(int batch_size, int sm_count, int n_max, int vocab_size,
+                                 int elems_per_block_per_loop) {
+  int max_useful = static_cast<int>(
+      (static_cast<int64_t>(vocab_size) + elems_per_block_per_loop - 1) / elems_per_block_per_loop);
+  int n_upper = std::min(n_max, std::max(1, max_useful));
   int n = sm_count / batch_size;  // floor(SMs / B)
   if (n < kNMin) {
     n = kNMin;
   }
-  if (n > n_max) {
-    n = n_max;
+  if (n > n_upper) {
+    n = n_upper;
   }
   return n;
 }
@@ -629,18 +649,20 @@ inline int pick_n_blocks_per_row(int batch_size, int sm_count, int n_max) {
 // ---------------------------------------------------------------------------
 // Pipeline launcher.
 // ---------------------------------------------------------------------------
-template <typename DType, int kVocabSize, int kMaxTopK, int kSoftmaxPolicy, bool kHasTopP>
+template <typename DType, int kMaxTopK, int kSoftmaxPolicy, bool kHasTopP>
 void launch_pipeline(int32_t* token_ids_out, const void* logits_ptr, uint8_t* penalty_mask_ptr,
-                     const int32_t* slot_id_ptr, const float* rp_arr, float rp_val,
-                     const float* temp_arr, float temp_val, int softmax_policy,
-                     const void* topk_ptr, int topk_int_bytes, int topk_val, const float* topp_ptr,
-                     float topp_val, const float* gumbel_noise_ptr, int batch_size, int vocab_size,
-                     int logits_row_stride, int max_topk, uint64_t rng_seed, cudaStream_t stream) {
-  const int penalty_row_bytes = (vocab_size + 7) / 8;
-
+                     const int32_t* slot_id_ptr, int penalty_row_bytes, int64_t penalty_total_bytes,
+                     const float* rp_arr, float rp_val, const float* temp_arr, float temp_val,
+                     int softmax_policy, const void* topk_ptr, int topk_int_bytes, int topk_val,
+                     const float* topp_ptr, float topp_val, const float* gumbel_noise_ptr,
+                     int batch_size, int vocab_size, int logits_row_stride, int max_topk,
+                     uint64_t rng_seed, cudaStream_t stream) {
   // Nmax = compile-time cap; N = runtime value ≤ Nmax.
   constexpr int kNmax = kMaxBlocksPerBatch<kMaxTopK>;
-  const int n_blocks_per_row = pick_n_blocks_per_row(batch_size, ::hpc::get_sm_count(), kNmax);
+  constexpr int kElemsPerBlockPerLoop =
+      (kThreadsPerBlock - kMaxTopK / kItemsPerThread) * kItemsPerThread;
+  const int n_blocks_per_row = pick_n_blocks_per_row(batch_size, ::hpc::get_sm_count(), kNmax,
+                                                     vocab_size, kElemsPerBlockPerLoop);
 
   // Scratch sized by Nmax (static strides); K1 writes first N slots, K2 masks
   // the rest. partial_max/sum only needed for BEFORE_TOPK.
@@ -652,12 +674,11 @@ void launch_pipeline(int32_t* token_ids_out, const void* logits_ptr, uint8_t* pe
 
   // --- Launch K1 ---
   dim3 grid1(n_blocks_per_row, batch_size);
-  fused_scan_topk_kernel<DType, kVocabSize, kMaxTopK, kSoftmaxPolicy>
-      <<<grid1, kThreadsPerBlock, 0, stream>>>(
-          mid_logits_buf.as<float>(), mid_tokens_buf.as<int>(), partial_max_buf.as<float>(),
-          partial_sum_buf.as<float>(), reinterpret_cast<const DType*>(logits_ptr),
-          logits_row_stride, penalty_mask_ptr, slot_id_ptr, rp_arr, rp_val, temp_arr, temp_val,
-          penalty_row_bytes, n_blocks_per_row, kNmax);
+  fused_scan_topk_kernel<DType, kMaxTopK, kSoftmaxPolicy><<<grid1, kThreadsPerBlock, 0, stream>>>(
+      mid_logits_buf.as<float>(), mid_tokens_buf.as<int>(), partial_max_buf.as<float>(),
+      partial_sum_buf.as<float>(), reinterpret_cast<const DType*>(logits_ptr), vocab_size,
+      logits_row_stride, penalty_mask_ptr, slot_id_ptr, rp_arr, rp_val, temp_arr, temp_val,
+      penalty_row_bytes, n_blocks_per_row, kNmax);
 
   // --- Launch K2 ---
   constexpr int kThreadsPerBlock2 = kNmax * kMaxTopK;
@@ -672,7 +693,7 @@ void launch_pipeline(int32_t* token_ids_out, const void* logits_ptr, uint8_t* pe
       token_ids_out, mid_logits_buf.as<float>(), mid_tokens_buf.as<int>(),
       partial_max_buf.as<float>(), partial_sum_buf.as<float>(), topk_ptr, topk_int_bytes, topk_val,
       topp_ptr, topp_val, gumbel_noise_ptr, vocab_size, penalty_mask_ptr, slot_id_ptr, rp_arr,
-      rp_val, penalty_row_bytes, rng_seed, rng_base_offset, n_blocks_per_row);
+      rp_val, penalty_row_bytes, penalty_total_bytes, rng_seed, rng_base_offset, n_blocks_per_row);
 }
 
 // ---------------------------------------------------------------------------
@@ -691,12 +712,21 @@ struct type_tag {
 // ---------------------------------------------------------------------------
 void fused_sampler_async(int32_t* token_ids_out, const void* logits_ptr, int logits_dtype,
                          uint8_t* penalty_mask_ptr, const int32_t* slot_id_ptr,
+                         int penalty_row_bytes, int64_t penalty_total_bytes,
                          const float* repetition_penalty_ptr, float repetition_penalty_val,
                          const float* temperature_ptr, float temperature_val, int softmax_policy,
                          const void* topk_ptr, int topk_int_bytes, int topk_val,
                          const float* topp_ptr, float topp_val, const float* gumbel_noise_ptr,
                          int batch_size, int vocab_size, int logits_row_stride, int max_topk,
                          uint64_t rng_seed, cudaStream_t stream) {
+  if (vocab_size <= 0) {
+    throw std::invalid_argument("fused_sampler: vocab_size must be > 0, got " +
+                                std::to_string(vocab_size));
+  }
+  if (batch_size == 0) {
+    return;
+  }
+
   using fused_sampler_kernels::launch_pipeline;
   using fused_sampler_kernels::type_tag;
   namespace kernels = fused_sampler_kernels;
@@ -705,39 +735,37 @@ void fused_sampler_async(int32_t* token_ids_out, const void* logits_ptr, int log
 
   // Tag-based dispatch: each lambda fixes one runtime axis to a compile-time
   // constant, bottoming out in launch_pipeline.
-  auto launch = [&](auto dtype_tag, auto vocab_tag, auto topk_tag, auto policy_tag, auto topp_tag) {
+  auto launch = [&](auto dtype_tag, auto topk_tag, auto policy_tag, auto topp_tag) {
     using DType = typename decltype(dtype_tag)::type;
-    constexpr int kVocabSize = decltype(vocab_tag)::value;
     constexpr int kMaxTopK = decltype(topk_tag)::value;
     constexpr int kSoftmaxPolicy = decltype(policy_tag)::value;
     constexpr bool kHasTopP = decltype(topp_tag)::value;
-    launch_pipeline<DType, kVocabSize, kMaxTopK, kSoftmaxPolicy, kHasTopP>(
-        token_ids_out, logits_ptr, penalty_mask_ptr, slot_id_ptr, repetition_penalty_ptr,
-        repetition_penalty_val, temperature_ptr, temperature_val, softmax_policy, topk_ptr,
-        topk_int_bytes, topk_val, topp_ptr, topp_val, gumbel_noise_ptr, batch_size, vocab_size,
-        logits_row_stride, max_topk, rng_seed, stream);
+    launch_pipeline<DType, kMaxTopK, kSoftmaxPolicy, kHasTopP>(
+        token_ids_out, logits_ptr, penalty_mask_ptr, slot_id_ptr, penalty_row_bytes,
+        penalty_total_bytes, repetition_penalty_ptr, repetition_penalty_val, temperature_ptr,
+        temperature_val, softmax_policy, topk_ptr, topk_int_bytes, topk_val, topp_ptr, topp_val,
+        gumbel_noise_ptr, batch_size, vocab_size, logits_row_stride, max_topk, rng_seed, stream);
   };
 
-  auto dispatch_topp = [&](auto dtype_tag, auto vocab_tag, auto topk_tag, auto policy_tag) {
+  auto dispatch_topp = [&](auto dtype_tag, auto topk_tag, auto policy_tag) {
     if (has_topp) {
-      launch(dtype_tag, vocab_tag, topk_tag, policy_tag, std::true_type{});
+      launch(dtype_tag, topk_tag, policy_tag, std::true_type{});
     } else {
-      launch(dtype_tag, vocab_tag, topk_tag, policy_tag, std::false_type{});
+      launch(dtype_tag, topk_tag, policy_tag, std::false_type{});
     }
   };
 
-  auto dispatch_softmax = [&](auto dtype_tag, auto vocab_tag, auto topk_tag) {
+  auto dispatch_softmax = [&](auto dtype_tag, auto topk_tag) {
     switch (softmax_policy) {
       case kernels::kSoftmaxNone:
-        dispatch_topp(dtype_tag, vocab_tag, topk_tag,
-                      std::integral_constant<int, kernels::kSoftmaxNone>{});
+        dispatch_topp(dtype_tag, topk_tag, std::integral_constant<int, kernels::kSoftmaxNone>{});
         break;
       case kernels::kSoftmaxBeforeTopk:
-        dispatch_topp(dtype_tag, vocab_tag, topk_tag,
+        dispatch_topp(dtype_tag, topk_tag,
                       std::integral_constant<int, kernels::kSoftmaxBeforeTopk>{});
         break;
       case kernels::kSoftmaxAfterTopk:
-        dispatch_topp(dtype_tag, vocab_tag, topk_tag,
+        dispatch_topp(dtype_tag, topk_tag,
                       std::integral_constant<int, kernels::kSoftmaxAfterTopk>{});
         break;
       default:
@@ -746,29 +774,18 @@ void fused_sampler_async(int32_t* token_ids_out, const void* logits_ptr, int log
     }
   };
 
-  auto dispatch_max_topk = [&](auto dtype_tag, auto vocab_tag) {
+  auto dispatch_max_topk = [&](auto dtype_tag) {
     if (max_topk == 32) {
-      dispatch_softmax(dtype_tag, vocab_tag, std::integral_constant<int, 32>{});
+      dispatch_softmax(dtype_tag, std::integral_constant<int, 32>{});
     } else {
-      dispatch_softmax(dtype_tag, vocab_tag, std::integral_constant<int, 64>{});
-    }
-  };
-
-  auto dispatch_vocab = [&](auto dtype_tag) {
-    switch (vocab_size) {
-      case 120832:
-        dispatch_max_topk(dtype_tag, std::integral_constant<int, 120832>{});
-        break;
-      default:
-        throw std::runtime_error("fused_sampler: unsupported vocab_size " +
-                                 std::to_string(vocab_size));
+      dispatch_softmax(dtype_tag, std::integral_constant<int, 64>{});
     }
   };
 
   if (logits_dtype == 0) {
-    dispatch_vocab(type_tag<float>{});
+    dispatch_max_topk(type_tag<float>{});
   } else {
-    dispatch_vocab(type_tag<__nv_bfloat16>{});
+    dispatch_max_topk(type_tag<__nv_bfloat16>{});
   }
 }
 
