@@ -179,7 +179,7 @@ def _graph_check(args):
     return errors
 
 
-@pytest.mark.parametrize("batch", [1, 8])
+@pytest.mark.parametrize("batch", [1, 4])
 @pytest.mark.parametrize("use_bf16_mul", [False, True])
 def test_default_selects_decode(small_weights, batch, use_bf16_mul):
     actual, kernels = _profile(_inputs(small_weights, batch, use_bf16_mul))
@@ -192,7 +192,7 @@ def test_default_selects_decode(small_weights, batch, use_bf16_mul):
     ), kernels
 
 
-@pytest.mark.parametrize("batch", range(1, 9))
+@pytest.mark.parametrize("batch", range(1, 5))
 @pytest.mark.parametrize("use_bf16_mul", [False, True])
 def test_hunyuan_pertensor_shapes(weights, batch, use_bf16_mul, record_property):
     args = _inputs(weights, batch, use_bf16_mul)
@@ -203,7 +203,7 @@ def test_hunyuan_pertensor_shapes(weights, batch, use_bf16_mul, record_property)
     record_property("max_abs", max(error["max_abs"] for error in errors))
 
 
-@pytest.mark.parametrize("batch", [2, 7, 8])
+@pytest.mark.parametrize("batch", [2, 3, 4])
 @pytest.mark.parametrize("use_bf16_mul", [False, True])
 def test_output_and_shared_output(small_weights, batch, use_bf16_mul):
     args = _inputs(small_weights, batch, use_bf16_mul)
@@ -222,7 +222,7 @@ def test_output_and_shared_output(small_weights, batch, use_bf16_mul):
     _check(actual, reference)
 
 
-@pytest.mark.parametrize("batch", [3, 7, 8])
+@pytest.mark.parametrize("batch", [2, 3, 4])
 @pytest.mark.parametrize("rank_ep,local_experts", [(0, 192), (1, 48), (7, 24)])
 @pytest.mark.parametrize("all_nonlocal", [False, True])
 def test_expert_parallel_and_invalid_routes(batch, rank_ep, local_experts, all_nonlocal):
@@ -279,7 +279,7 @@ def test_fp8_saturation(small_weights, use_bf16_mul):
     _check(_run(args), _reference(args))
 
 
-@pytest.mark.parametrize("batch", [2, 7, 8])
+@pytest.mark.parametrize("batch", [2, 3, 4])
 @pytest.mark.parametrize("use_bf16_mul", [False, True])
 def test_large_fp8_values(small_weights, batch, use_bf16_mul):
     args = _inputs(small_weights, batch, use_bf16_mul)
@@ -323,7 +323,7 @@ def test_legacy_alias_and_api_contract(small_weights):
 
 @pytest.mark.parametrize("fallback", ["batch", "shape", "topk", "scale_layout"])
 def test_automatic_fallback(small_weights, fallback):
-    args = _inputs(small_weights, 9 if fallback == "batch" else 2)
+    args = _inputs(small_weights, 5 if fallback == "batch" else 2)
     if fallback == "shape":
         args["x"] = args["x"][:, :512].contiguous()
         args["gate_up_weight"] = args["gate_up_weight"][:, :, :512].contiguous()

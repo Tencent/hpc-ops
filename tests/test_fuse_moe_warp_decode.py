@@ -192,7 +192,7 @@ def _check(actual, reference):
     assert maximum < max(0.15 * rms, 1e-6), (maximum, rms)
 
 
-@pytest.mark.parametrize("batch", [1, 8])
+@pytest.mark.parametrize("batch", [1, 4])
 def test_default_selects_decode(weights, batch):
     actual, kernels = _profile(_inputs(weights, batch))
     assert actual.shape == (batch, weights["hidden"])
@@ -200,7 +200,7 @@ def test_default_selects_decode(weights, batch):
     assert any("warp_decode" in name and "moe_down" in name for name in kernels), kernels
 
 
-@pytest.mark.parametrize("batch", range(1, 9))
+@pytest.mark.parametrize("batch", range(1, 5))
 def test_decode_shapes(weights, batch):
     args = _inputs(weights, batch)
     eager = _run(args)
@@ -377,7 +377,7 @@ def test_automatic_fallback(small_weights, fallback):
     weights = small_weights
     if fallback == "shape":
         weights = _make_weights(("general", 512, 256, 32, 8))
-    args = _inputs(weights, 9 if fallback == "batch" else 2)
+    args = _inputs(weights, 5 if fallback == "batch" else 2)
     # Zero projections make shared addition exact for either rounding policy.
     # General-path random-GEMM accuracy remains covered by its own test suite.
     args["x"].view(torch.uint8).zero_()
@@ -534,7 +534,7 @@ def test_compile_fullgraph(small_weights):
         (4096, 128, 512, 10),
     ],
 )
-@pytest.mark.parametrize("batch_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("batch_size", [1, 2, 4])
 def test_bf16_direct_input_matches_reference(hidden, inter, experts, topk, batch_size):
     torch.manual_seed(1234 + batch_size + hidden + inter)
     device = "cuda"

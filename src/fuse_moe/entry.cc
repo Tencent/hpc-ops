@@ -585,10 +585,10 @@ torch::Tensor fuse_moe_entry(const torch::Tensor &x, const torch::Tensor &gate_u
   int num_tokens_per_group_avg = num_seq * num_topk / num_expert_total;
   TORCH_CHECK(num_topk <= 128, "num_topk must less than or equal to 128");
 
-  // SM90 per-tensor FP8 decode: Hunyuan-v3 TP8, batch 0-8.
+  // SM90 per-tensor FP8 decode: Hunyuan-v3 TP8, batch 0-4.
   // H=4096, intermediate/rank=192, E=192, top-k=8.
   if (x.is_cuda() && x.dim() == 2 && gate_up_weight.dim() == 3 && topk_ids.dim() == 2 &&
-      get_sm_arch() == 90 && x.size(0) <= 8 && x.size(1) == 4096 && gate_up_weight.size(1) == 384 &&
+      get_sm_arch() == 90 && x.size(0) <= 4 && x.size(1) == 4096 && gate_up_weight.size(1) == 384 &&
       num_expert_total == 192 && topk_ids.size(1) == 8 && gate_up_scale.dim() == 1 &&
       down_scale.dim() == 1 && act_and_mul_scale.dim() == 1) {
     return fuse_moe_pertensor_warp_decode_entry(
@@ -799,11 +799,11 @@ torch::Tensor fuse_moe_blockwise_entry(
 
   TORCH_CHECK(num_topk <= 128, "num_topk must less than or equal to 128");
 
-  // SM90 blockwise FP8 decode, batch 0-8:
+  // SM90 blockwise FP8 decode, batch 0-4:
   // Qwen3.5/3.6-35B-A3B TP1/TP2; Qwen3.5-122B-A10B TP2/TP4;
   // Qwen3.5-397B-A17B TP4/TP8; Qwen3-Next-80B-A3B TP1/TP2; Hy4 TP8.
   if (x.is_cuda() && x.dim() == 2 && gate_up_weight.dim() == 3 && topk_ids.dim() == 2 &&
-      get_sm_arch() == 90 && x.size(0) <= 8 &&
+      get_sm_arch() == 90 && x.size(0) <= 4 &&
       is_warp_decode_shape(x.size(1), gate_up_weight.size(1) / 2, num_expert_total,
                            topk_ids.size(1)) &&
       (is_bf16_input || x_scale->dim() == 2) && gate_up_weight_scale.dim() == 3 &&
