@@ -2,7 +2,7 @@
 
 import torch
 from torch import Tensor
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 def count_and_gather(
@@ -201,7 +201,7 @@ def fuse_moe_pertensor_fp8(
 
 def fuse_moe_blockwise_fp8(
     x: Tensor,
-    x_scale: Tensor,
+    x_scale: Optional[Tensor],
     gate_up_weight: Tensor,
     gate_up_weight_scale: Tensor,
     down_weight: Tensor,
@@ -231,7 +231,7 @@ def fuse_moe_blockwise_fp8(
 
 def fuse_moe_blockwise(
     x: Tensor,
-    x_scale: Tensor,
+    x_scale: Optional[Tensor],
     gate_up_weight: Tensor,
     gate_up_weight_scale: Tensor,
     down_weight: Tensor,
@@ -332,7 +332,7 @@ def fuse_moe_pertensor_fp8_fake(
 @torch.library.register_fake("hpc::fuse_moe_blockwise")
 def fuse_moe_blockwise_fake(
     x: Tensor,
-    x_scale: Tensor,
+    x_scale: Optional[Tensor],
     gate_up_weight: Tensor,
     gate_up_weight_scale: Tensor,
     down_weight: Tensor,
@@ -354,7 +354,7 @@ def fuse_moe_blockwise_fake(
 @torch.library.register_fake("hpc::fuse_moe_blockwise_fp8")
 def fuse_moe_blockwise_fp8_fake(
     x: Tensor,
-    x_scale: Tensor,
+    x_scale: Optional[Tensor],
     gate_up_weight: Tensor,
     gate_up_weight_scale: Tensor,
     down_weight: Tensor,

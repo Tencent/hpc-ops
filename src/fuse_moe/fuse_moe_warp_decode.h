@@ -21,6 +21,11 @@ void gate_up_async(const void* input, const void* weight, const float* input_sca
                    int hidden, int inter, int num_experts, int topk, int expert_start,
                    cudaStream_t stream);
 
+// Direct BF16 activation read (no input FP8 quantization needed).
+void gate_up_bf16_async(const void* input, const void* weight, const float* weight_scale,
+                        const int* topk_ids, void* out, int batch_size, int hidden, int inter,
+                        int num_experts, int topk, int expert_start, cudaStream_t stream);
+
 void down_async(const void* buffer, const void* weight, const float* buffer_scale,
                 const float* weight_scale, const int* topk_ids, const float* topk_scale,
                 const void* shared_output, void* out, int batch_size, int hidden, int inter,

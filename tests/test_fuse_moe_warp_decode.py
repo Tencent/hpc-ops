@@ -416,6 +416,8 @@ def test_invalid_expert_rank(small_weights, rank_ep):
     "invalid",
     [
         "x_dtype",
+        "bf16_with_x_scale",
+        "fp8_without_x_scale",
         "x_scale_dtype",
         "weight_scale_dtype",
         "scale_shape",
@@ -430,7 +432,11 @@ def test_invalid_expert_rank(small_weights, rank_ep):
 def test_reject_invalid_layouts(small_weights, invalid):
     args = _inputs(small_weights, 2)
     if invalid == "x_dtype":
+        args["x"] = args["x"].half()
+    elif invalid == "bf16_with_x_scale":
         args["x"] = args["x"].bfloat16()
+    elif invalid == "fp8_without_x_scale":
+        args["x_scale"] = None
     elif invalid == "x_scale_dtype":
         args["x_scale"] = args["x_scale"].half()
     elif invalid == "weight_scale_dtype":
@@ -517,3 +523,98 @@ def test_compile_fullgraph(small_weights):
     compiled = torch.compile(forward, backend="eager", fullgraph=True)
     actual = compiled(args["x"], args["x_scale"], args["topk_ids"], args["topk_scale"])
     assert torch.equal(actual, _run(args))
+
+
+@pytest.mark.parametrize(
+    "hidden,inter,experts,topk",
+    [
+        (2048, 512, 256, 8),
+        (6144, 256, 256, 8),
+        (3072, 256, 256, 8),
+        (4096, 128, 512, 10),
+    ],
+)
+@pytest.mark.parametrize("batch_size", [1, 2, 4, 8])
+def test_bf16_direct_input_matches_reference(hidden, inter, experts, topk, batch_size):
+    torch.manual_seed(1234 + batch_size + hidden + inter)
+    device = "cuda"
+    gu_bf16 = torch.randn(experts, 2 * inter, hidden, dtype=torch.bfloat16, device=device) * 0.02
+    dn_bf16 = torch.randn(experts, hidden, inter, dtype=torch.bfloat16, device=device) * 0.02
+
+    def q128(w):
+        e, n, k = w.shape
+        bn, bk = n // 128, k // 128
+        wb = w.float().view(e, bn, 128, bk, 128)
+        sc = (wb.abs().amax(dim=(2, 4)) / 448.0).clamp(min=1e-12)
+        q = (wb / sc[:, :, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        pad = (bk + 3) // 4 * 4
+        if pad != bk:
+            sc_pad = torch.zeros((e, bn, pad), dtype=torch.float32, device=device)
+            sc_pad[:, :, :bk] = sc
+            sc = sc_pad
+        return q.view(e, n, k).contiguous(), sc.contiguous()
+
+    gu_q, gu_s = q128(gu_bf16)
+    dn_q, dn_s = q128(dn_bf16)
+    x_bf16 = torch.randn(batch_size, hidden, dtype=torch.bfloat16, device=device)
+    scores = torch.randn(batch_size, experts, dtype=torch.float32, device=device)
+    tw, ti = torch.topk(scores.softmax(dim=-1), topk, dim=-1)
+    tw = (tw / tw.sum(dim=-1, keepdim=True)).float().contiguous()
+    ti = ti.to(torch.int32).contiguous()
+    shared = torch.randn(batch_size, hidden, dtype=torch.bfloat16, device=device) * 0.05
+
+    # Exact-value identity: values representable in both FP8 and BF16 with unit x_scale must match identically.
+    xq_exact = torch.randint(-3, 4, (batch_size, hidden), device=device).to(torch.float8_e4m3fn)
+    xs_exact = torch.ones((batch_size, hidden // 128), dtype=torch.float32, device=device)
+    ref_exact = hpc.fuse_moe_blockwise(
+        xq_exact, xs_exact, gu_q, gu_s, dn_q, dn_s, ti, tw, 0, experts, shared_output=shared
+    )
+    out_exact = torch.empty_like(ref_exact)
+    act_exact = hpc.fuse_moe_blockwise(
+        xq_exact.bfloat16().contiguous(), None, gu_q, gu_s, dn_q, dn_s, ti, tw, 0, experts,
+        shared_output=shared, output=out_exact,
+    )
+    assert act_exact is out_exact
+    assert torch.equal(act_exact, ref_exact)
+
+    # Raw BF16 input vs FP8-quantized input path
+    x_b = x_bf16.float().view(batch_size, hidden // 128, 128)
+    xs = (x_b.abs().amax(dim=2) / 448.0).clamp(min=1e-10).contiguous()
+    xq = (x_b / xs[:, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(batch_size, hidden).contiguous()
+    ref_fp8 = hpc.fuse_moe_blockwise(
+        xq, xs, gu_q, gu_s, dn_q, dn_s, ti, tw, 0, experts, shared_output=shared
+    )
+    actual_raw = hpc.fuse_moe_blockwise(
+        x_bf16, None, gu_q, gu_s, dn_q, dn_s, ti, tw, 0, experts, shared_output=shared
+    )
+    assert torch.isfinite(actual_raw).all()
+    raw_nrmse = (actual_raw.float() - ref_fp8.float()).norm().item() / (ref_fp8.float().norm().item() + 1e-12)
+    assert raw_nrmse < 0.06, f"Raw BF16 vs FP8 NRMSE too high: {raw_nrmse}"
+
+
+def test_bf16_direct_fallback_batch16():
+    torch.manual_seed(77)
+    hidden, inter, experts, topk, batch_size = 2048, 512, 256, 8, 16
+    device = "cuda"
+    gu_bf16 = torch.randn(experts, 2 * inter, hidden, dtype=torch.bfloat16, device=device) * 0.02
+    dn_bf16 = torch.randn(experts, hidden, inter, dtype=torch.bfloat16, device=device) * 0.02
+
+    def q128(w):
+        e, n, k = w.shape
+        bn, bk = n // 128, k // 128
+        wb = w.float().view(e, bn, 128, bk, 128)
+        sc = (wb.abs().amax(dim=(2, 4)) / 448.0).clamp(min=1e-12)
+        q = (wb / sc[:, :, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        return q.view(e, n, k).contiguous(), sc.contiguous()
+
+    gu_q, gu_s = q128(gu_bf16)
+    dn_q, dn_s = q128(dn_bf16)
+    x_bf16 = torch.randn(batch_size, hidden, dtype=torch.bfloat16, device=device)
+    scores = torch.randn(batch_size, experts, dtype=torch.float32, device=device)
+    tw, ti = torch.topk(scores.softmax(dim=-1), topk, dim=-1)
+    tw = (tw / tw.sum(dim=-1, keepdim=True)).float().contiguous()
+    ti = ti.to(torch.int32).contiguous()
+
+    actual = hpc.fuse_moe_blockwise(x_bf16, None, gu_q, gu_s, dn_q, dn_s, ti, tw, 0, experts)
+    assert actual.shape == (batch_size, hidden) and actual.dtype == torch.bfloat16
+    assert torch.isfinite(actual).all()

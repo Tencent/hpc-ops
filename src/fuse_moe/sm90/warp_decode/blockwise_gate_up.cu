@@ -76,11 +76,12 @@ __global__ void quantize_fp8_blockwise_kernel(const Bf16* X,   // [rows, cols]
 
 template <bool kPrefetchNext, int kOuts = kOutsPerWarp, int kGateWarps = kWarpsPerCta,
           int kStaticHidden = 0, int kStaticInter = 0, int kStaticExperts = 0, int kStaticTopk = 0,
-          bool kFlatRoutes = (kStaticTopk != 0), bool kCacheFactors = false, int kSplitK = 1>
+          bool kFlatRoutes = (kStaticTopk != 0), bool kCacheFactors = false, int kSplitK = 1,
+          bool kBf16Input = false>
 __global__ void moe_gate_up_3d_batched_kernel(
-    const Fp8* X,          // [B, hidden]
+    const void* X,         // [B, hidden] (FP8 e4m3 or BF16 when kBf16Input)
     const Fp8* W,          // [E, 2*inter, hidden]
-    const float* x_scale,  // [B, hidden / kScaleGroup]
+    const float* x_scale,  // [B, hidden / kScaleGroup] (unused when kBf16Input)
     const float* w_scale,  // [E, 2*inter / kScaleGroup, padded K-scale columns]
     const int* topk_ids,   // [B, topk]
     Bf16* out,             // [B*topk, inter]
@@ -124,7 +125,11 @@ __global__ void moe_gate_up_3d_batched_kernel(
 
   const int expert_id = global_expert_id - expert_start;
   const int weight_scale_cols = (hidden_size / kScaleGroup + 3) / 4 * 4;
-  const Fp8* x_ptr = X + static_cast<size_t>(token_id) * hidden_size;
+  const Fp8* x_ptr =
+      kBf16Input ? nullptr : static_cast<const Fp8*>(X) + static_cast<size_t>(token_id) * hidden_size;
+  const Bf16* x_bf16_ptr =
+      kBf16Input ? static_cast<const Bf16*>(X) + static_cast<size_t>(token_id) * hidden_size
+                 : nullptr;
   const size_t expert_stride = static_cast<size_t>(2 * inter_size) * hidden_size;
   const Fp8* gate_ptr = W + static_cast<size_t>(expert_id) * expert_stride +
                         static_cast<size_t>(neuron_n) * hidden_size;
@@ -153,10 +158,15 @@ __global__ void moe_gate_up_3d_batched_kernel(
   float cached_gate_factor = 0.f, cached_up_factor = 0.f;
   if constexpr (kCacheFactors) {
     if (lane_id < hidden_size / kScaleGroup) {
-      const float scale =
-          x_scale[static_cast<size_t>(token_id) * (hidden_size / kScaleGroup) + lane_id];
-      cached_gate_factor = scale * gate_scale[lane_id];
-      cached_up_factor = scale * up_scale[lane_id];
+      if constexpr (kBf16Input) {
+        cached_gate_factor = gate_scale[lane_id];
+        cached_up_factor = up_scale[lane_id];
+      } else {
+        const float scale =
+            x_scale[static_cast<size_t>(token_id) * (hidden_size / kScaleGroup) + lane_id];
+        cached_gate_factor = scale * gate_scale[lane_id];
+        cached_up_factor = scale * up_scale[lane_id];
+      }
     }
   }
 
@@ -166,22 +176,43 @@ __global__ void moe_gate_up_3d_batched_kernel(
       current_g = pref_g;
       current_u = pref_u;
     }
-    uint4 xv = *reinterpret_cast<const uint4*>(&x_ptr[k]);
-    if constexpr (kPrefetchNext) {
-      // Overlap the next first-output weight loads with this K block.
-      if (k + kWarpSize * kVecBytes < k_end) {
-        pref_g = load_evict_u4(&gate_ptr[k + kWarpSize * kVecBytes]);
-        pref_u = load_evict_u4(&up_ptr[k + kWarpSize * kVecBytes]);
-      }
-    }
-    const auto* x_pairs = reinterpret_cast<const uint16_t*>(&xv);
     float2 xf[kVecBytes / 2];
+    if constexpr (kBf16Input) {
+      const uint4 xv0 = *reinterpret_cast<const uint4*>(&x_bf16_ptr[k]);
+      const uint4 xv1 = *reinterpret_cast<const uint4*>(&x_bf16_ptr[k + 8]);
+      if constexpr (kPrefetchNext) {
+        if (k + kWarpSize * kVecBytes < k_end) {
+          pref_g = load_evict_u4(&gate_ptr[k + kWarpSize * kVecBytes]);
+          pref_u = load_evict_u4(&up_ptr[k + kWarpSize * kVecBytes]);
+        }
+      }
+      const auto* p0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+      const auto* p1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
 #pragma unroll
-    for (int i = 0; i < kVecBytes / 2; ++i) xf[i] = unpack_fp8_f2(x_pairs[i]);
+      for (int i = 0; i < 4; ++i) {
+        xf[i] = __bfloat1622float2(p0[i]);
+        xf[i + 4] = __bfloat1622float2(p1[i]);
+      }
+    } else {
+      uint4 xv = *reinterpret_cast<const uint4*>(&x_ptr[k]);
+      if constexpr (kPrefetchNext) {
+        // Overlap the next first-output weight loads with this K block.
+        if (k + kWarpSize * kVecBytes < k_end) {
+          pref_g = load_evict_u4(&gate_ptr[k + kWarpSize * kVecBytes]);
+          pref_u = load_evict_u4(&up_ptr[k + kWarpSize * kVecBytes]);
+        }
+      }
+      const auto* x_pairs = reinterpret_cast<const uint16_t*>(&xv);
+#pragma unroll
+      for (int i = 0; i < kVecBytes / 2; ++i) xf[i] = unpack_fp8_f2(x_pairs[i]);
+    }
     float gate_factor, up_factor;
     if constexpr (kCacheFactors) {
       gate_factor = __shfl_sync(0xffffffff, cached_gate_factor, k / kScaleGroup);
       up_factor = __shfl_sync(0xffffffff, cached_up_factor, k / kScaleGroup);
+    } else if constexpr (kBf16Input) {
+      gate_factor = gate_scale[k / kScaleGroup];
+      up_factor = up_scale[k / kScaleGroup];
     } else {
       const float scale =
           x_scale[static_cast<size_t>(token_id) * (hidden_size / kScaleGroup) + k / kScaleGroup];
@@ -268,11 +299,10 @@ __global__ void moe_gate_up_3d_batched_kernel(
 
 // Fused gate_up + SiLU*mul for blockwise FP8 decode.
 template <int kStaticHidden, int kStaticInter = 0, int kStaticExperts = 0, int kStaticTopk = 0,
-          bool kFlatRoutes = (kStaticTopk != 0), bool kCacheFactors = false>
+          bool kFlatRoutes = (kStaticTopk != 0), bool kCacheFactors = false, bool kBf16Input = false>
 void launch_gate_for_shape(const void* X, const void* W, const float* x_scale, const float* w_scale,
                            const int* topk_ids, void* out, int batch_size, int hidden, int inter,
                            int num_experts, int topk, int expert_start, cudaStream_t stream) {
-  const auto* input = static_cast<const Fp8*>(X);
   const auto* weights = static_cast<const Fp8*>(W);
   auto* output = static_cast<Bf16*>(out);
   cudaLaunchAttribute attr[1];
@@ -286,8 +316,9 @@ void launch_gate_for_shape(const void* X, const void* W, const float* x_scale, c
       cudaLaunchKernelEx(
           &cfg,
           moe_gate_up_3d_batched_kernel<true, 1, kWarpsPerCta, kStaticHidden, kStaticInter,
-                                        kStaticExperts, kStaticTopk, kFlatRoutes, kCacheFactors, 4>,
-          input, weights, x_scale, w_scale, topk_ids, output, hidden, inter, num_experts, topk,
+                                        kStaticExperts, kStaticTopk, kFlatRoutes, kCacheFactors, 4,
+                                        kBf16Input>,
+          X, weights, x_scale, w_scale, topk_ids, output, hidden, inter, num_experts, topk,
           expert_start);
       return;
     }
@@ -299,8 +330,9 @@ void launch_gate_for_shape(const void* X, const void* W, const float* x_scale, c
     cudaLaunchKernelEx(
         &cfg,
         moe_gate_up_3d_batched_kernel<true, 1, kWarpsPerCta, kStaticHidden, kStaticInter,
-                                      kStaticExperts, kStaticTopk, kFlatRoutes, kCacheFactors>,
-        input, weights, x_scale, w_scale, topk_ids, output, hidden, inter, num_experts, topk,
+                                      kStaticExperts, kStaticTopk, kFlatRoutes, kCacheFactors, 1,
+                                      kBf16Input>,
+        X, weights, x_scale, w_scale, topk_ids, output, hidden, inter, num_experts, topk,
         expert_start);
     return;
   }
@@ -311,8 +343,9 @@ void launch_gate_for_shape(const void* X, const void* W, const float* x_scale, c
     cudaLaunchKernelEx(
         &cfg,
         moe_gate_up_3d_batched_kernel<true, kOutsPerWarp, kWarpsPerCta, kStaticHidden, kStaticInter,
-                                      kStaticExperts, kStaticTopk, kFlatRoutes, kCacheFactors>,
-        input, weights, x_scale, w_scale, topk_ids, output, hidden, inter, num_experts, topk,
+                                      kStaticExperts, kStaticTopk, kFlatRoutes, kCacheFactors, 1,
+                                      kBf16Input>,
+        X, weights, x_scale, w_scale, topk_ids, output, hidden, inter, num_experts, topk,
         expert_start);
   } else {
     // High-CTA B>=2 paths disable software prefetch and factor caching to stay at 54 regs
@@ -321,10 +354,86 @@ void launch_gate_for_shape(const void* X, const void* W, const float* x_scale, c
     cudaLaunchKernelEx(
         &cfg,
         moe_gate_up_3d_batched_kernel<false, kOutsPerWarp, kWarpsPerCta, kStaticHidden,
-                                      kStaticInter, kStaticExperts, kStaticTopk, kFlatRoutes,
-                                      false>,
-        input, weights, x_scale, w_scale, topk_ids, output, hidden, inter, num_experts, topk,
+                                      kStaticInter, kStaticExperts, kStaticTopk, kFlatRoutes, false,
+                                      1, kBf16Input>,
+        X, weights, x_scale, w_scale, topk_ids, output, hidden, inter, num_experts, topk,
         expert_start);
+  }
+}
+
+template <bool kBf16Input>
+void dispatch_gate_up(const void* X, const void* W, const float* x_scale, const float* w_scale,
+                      const int* topk_ids, void* out, int batch_size, int hidden, int inter,
+                      int num_experts, int topk, int expert_start, cudaStream_t stream) {
+  if (!batch_size) return;
+
+  if (hidden == 2048 && inter == 512 && num_experts == 256 && topk == 8) {
+    launch_gate_for_shape<2048, 512, 256, 8, true, false, kBf16Input>(
+        X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+        expert_start, stream);
+  } else if (batch_size <= 8 && hidden == 3072 && num_experts == 256 && topk == 8 &&
+             (inter == 512 || inter == 256)) {
+    if (inter == 512) {
+      launch_gate_for_shape<3072, 512, 256, 8, true, false, kBf16Input>(
+          X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+          expert_start, stream);
+    } else {
+      launch_gate_for_shape<3072, 256, 256, 8, true, false, kBf16Input>(
+          X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+          expert_start, stream);
+    }
+  } else if (batch_size <= 8 && hidden == 2048 && inter == 256 && num_experts == 256 && topk == 8) {
+    launch_gate_for_shape<2048, 256, 256, 8, true, false, kBf16Input>(
+        X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+        expert_start, stream);
+  } else if (batch_size <= 8 && hidden == 6144 && inter == 256 && num_experts == 256 && topk == 8) {
+    launch_gate_for_shape<6144, 256, 256, 8, true, false, kBf16Input>(
+        X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+        expert_start, stream);
+  } else if (batch_size <= 8 && hidden == 2048 && num_experts == 512 && topk == 10 &&
+             (inter == 256 || inter == 512)) {
+    if (inter == 512) {
+      launch_gate_for_shape<2048, 512, 512, 10, true, false, kBf16Input>(
+          X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+          expert_start, stream);
+    } else {
+      launch_gate_for_shape<2048, 256, 512, 10, true, false, kBf16Input>(
+          X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+          expert_start, stream);
+    }
+  } else if (batch_size <= 8 && hidden == 4096 && num_experts == 512 && topk == 10 &&
+             (inter == 128 || inter == 256)) {
+    if (inter == 128) {
+      launch_gate_for_shape<4096, 128, 512, 10, true, true, kBf16Input>(
+          X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+          expert_start, stream);
+    } else {
+      launch_gate_for_shape<4096, 256, 512, 10, true, true, kBf16Input>(
+          X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+          expert_start, stream);
+    }
+  } else {
+    switch (hidden) {
+      case 2048:
+        launch_gate_for_shape<2048, 0, 0, 0, false, false, kBf16Input>(
+            X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+            expert_start, stream);
+        break;
+      case 3072:
+        launch_gate_for_shape<3072, 0, 0, 0, false, false, kBf16Input>(
+            X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+            expert_start, stream);
+        break;
+      case 4096:
+        launch_gate_for_shape<4096, 0, 0, 0, false, false, kBf16Input>(
+            X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+            expert_start, stream);
+        break;
+      default:
+        launch_gate_for_shape<0, 0, 0, 0, false, false, kBf16Input>(
+            X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
+            expert_start, stream);
+    }
   }
 }
 
@@ -347,72 +456,15 @@ void quantize_async(const void* X, void* out, float* scale, int rows, int cols,
 void gate_up_async(const void* X, const void* W, const float* x_scale, const float* w_scale,
                    const int* topk_ids, void* out, int batch_size, int hidden, int inter,
                    int num_experts, int topk, int expert_start, cudaStream_t stream) {
-  if (!batch_size) return;
+  dispatch_gate_up<false>(X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter,
+                          num_experts, topk, expert_start, stream);
+}
 
-  if (hidden == 2048 && inter == 512 && num_experts == 256 && topk == 8) {
-    launch_gate_for_shape<2048, 512, 256, 8>(X, W, x_scale, w_scale, topk_ids, out, batch_size,
-                                             hidden, inter, num_experts, topk, expert_start,
-                                             stream);
-  } else if (batch_size <= 8 && hidden == 3072 && num_experts == 256 && topk == 8 &&
-             (inter == 512 || inter == 256)) {
-    if (inter == 512) {
-      launch_gate_for_shape<3072, 512, 256, 8, true, false>(X, W, x_scale, w_scale, topk_ids, out,
-                                                            batch_size, hidden, inter, num_experts,
-                                                            topk, expert_start, stream);
-    } else {
-      launch_gate_for_shape<3072, 256, 256, 8, true, false>(X, W, x_scale, w_scale, topk_ids, out,
-                                                            batch_size, hidden, inter, num_experts,
-                                                            topk, expert_start, stream);
-    }
-  } else if (batch_size <= 8 && hidden == 2048 && inter == 256 && num_experts == 256 && topk == 8) {
-    launch_gate_for_shape<2048, 256, 256, 8, true, false>(X, W, x_scale, w_scale, topk_ids, out,
-                                                          batch_size, hidden, inter, num_experts,
-                                                          topk, expert_start, stream);
-  } else if (batch_size <= 8 && hidden == 6144 && inter == 256 && num_experts == 256 && topk == 8) {
-    launch_gate_for_shape<6144, 256, 256, 8, true, false>(X, W, x_scale, w_scale, topk_ids, out,
-                                                          batch_size, hidden, inter, num_experts,
-                                                          topk, expert_start, stream);
-  } else if (batch_size <= 8 && hidden == 2048 && num_experts == 512 && topk == 10 &&
-             (inter == 256 || inter == 512)) {
-    if (inter == 512) {
-      launch_gate_for_shape<2048, 512, 512, 10, true, false>(
-          X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
-          expert_start, stream);
-    } else {
-      launch_gate_for_shape<2048, 256, 512, 10, true, false>(
-          X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter, num_experts, topk,
-          expert_start, stream);
-    }
-  } else if (batch_size <= 8 && hidden == 4096 && num_experts == 512 && topk == 10 &&
-             (inter == 128 || inter == 256)) {
-    if (inter == 128) {
-      launch_gate_for_shape<4096, 128, 512, 10, true, true>(X, W, x_scale, w_scale, topk_ids, out,
-                                                            batch_size, hidden, inter, num_experts,
-                                                            topk, expert_start, stream);
-    } else {
-      launch_gate_for_shape<4096, 256, 512, 10, true, true>(X, W, x_scale, w_scale, topk_ids, out,
-                                                            batch_size, hidden, inter, num_experts,
-                                                            topk, expert_start, stream);
-    }
-  } else {
-    switch (hidden) {
-      case 2048:
-        launch_gate_for_shape<2048>(X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden,
-                                    inter, num_experts, topk, expert_start, stream);
-        break;
-      case 3072:
-        launch_gate_for_shape<3072>(X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden,
-                                    inter, num_experts, topk, expert_start, stream);
-        break;
-      case 4096:
-        launch_gate_for_shape<4096>(X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden,
-                                    inter, num_experts, topk, expert_start, stream);
-        break;
-      default:
-        launch_gate_for_shape<0>(X, W, x_scale, w_scale, topk_ids, out, batch_size, hidden, inter,
-                                 num_experts, topk, expert_start, stream);
-    }
-  }
+void gate_up_bf16_async(const void* X, const void* W, const float* w_scale, const int* topk_ids,
+                        void* out, int batch_size, int hidden, int inter, int num_experts, int topk,
+                        int expert_start, cudaStream_t stream) {
+  dispatch_gate_up<true>(X, W, nullptr, w_scale, topk_ids, out, batch_size, hidden, inter,
+                         num_experts, topk, expert_start, stream);
 }
 
 }  // namespace warp_decode

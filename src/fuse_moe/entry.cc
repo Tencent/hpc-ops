@@ -382,12 +382,14 @@ torch::Tensor fuse_moe_pertensor_warp_decode_entry(
 }
 
 torch::Tensor fuse_moe_warp_decode_entry(
-    const torch::Tensor &x, const torch::Tensor &x_scale, const torch::Tensor &gate_up_weight,
-    const torch::Tensor &gate_up_weight_scale, const torch::Tensor &down_weight,
-    const torch::Tensor &down_weight_scale, const torch::Tensor &topk_ids,
-    const torch::Tensor &topk_scale, std::optional<torch::Tensor> shared_output, int64_t rank_ep,
-    int64_t num_expert_total, std::optional<torch::Tensor> output) {
+    const torch::Tensor &x, std::optional<torch::Tensor> x_scale,
+    const torch::Tensor &gate_up_weight, const torch::Tensor &gate_up_weight_scale,
+    const torch::Tensor &down_weight, const torch::Tensor &down_weight_scale,
+    const torch::Tensor &topk_ids, const torch::Tensor &topk_scale,
+    std::optional<torch::Tensor> shared_output, int64_t rank_ep, int64_t num_expert_total,
+    std::optional<torch::Tensor> output) {
   const auto device = x.device();
+  const bool is_bf16_input = (x.dtype() == torch::kBFloat16);
   const int64_t batch_size = x.size(0);
   const int64_t hidden = x.size(1);
   const int64_t inter = gate_up_weight.size(1) / 2;
@@ -397,11 +399,16 @@ torch::Tensor fuse_moe_warp_decode_entry(
 
   TORCH_CHECK(down_weight.dim() == 3 && topk_scale.dim() == 2,
               "down_weight must be 3D and topk_scale must be 2D");
-  TORCH_CHECK(x_scale.dtype() == torch::kFloat32, "x_scale dtype must be float32");
-  TORCH_CHECK(x_scale.device() == device && gate_up_weight.device() == device &&
-                  gate_up_weight_scale.device() == device && down_weight.device() == device &&
-                  down_weight_scale.device() == device && topk_ids.device() == device &&
-                  topk_scale.device() == device,
+  if (!is_bf16_input) {
+    TORCH_CHECK(x_scale.has_value(), "x_scale is required when x is float8_e4m3fn");
+    TORCH_CHECK(x_scale->dtype() == torch::kFloat32, "x_scale dtype must be float32");
+    TORCH_CHECK(x_scale->device() == device, "all inputs must be on the same CUDA device as x");
+  } else {
+    TORCH_CHECK(!x_scale.has_value(), "x_scale must be None when x is bfloat16");
+  }
+  TORCH_CHECK(gate_up_weight.device() == device && gate_up_weight_scale.device() == device &&
+                  down_weight.device() == device && down_weight_scale.device() == device &&
+                  topk_ids.device() == device && topk_scale.device() == device,
               "all inputs must be on the same CUDA device as x");
   TORCH_CHECK(local_experts > 0 && num_expert_total % local_experts == 0 && rank_ep >= 0 &&
                   rank_ep < num_expert_total / local_experts,
@@ -430,9 +437,12 @@ torch::Tensor fuse_moe_warp_decode_entry(
     TORCH_CHECK(out.is_contiguous(), "output must be contiguous");
     TORCH_CHECK(out.dtype() == torch::kBFloat16, "output dtype must be bfloat16");
     TORCH_CHECK(out.sizes() == x.sizes(), "output shape must match x");
-    for (const auto &input : {x, x_scale, gate_up_weight, gate_up_weight_scale, down_weight,
+    for (const auto &input : {x, gate_up_weight, gate_up_weight_scale, down_weight,
                               down_weight_scale, topk_ids, topk_scale}) {
       at::assert_no_overlap(out, input);
+    }
+    if (!is_bf16_input) {
+      at::assert_no_overlap(out, *x_scale);
     }
     if (shared_output.has_value()) {
       at::assert_no_partial_overlap(out, *shared_output);
@@ -455,13 +465,23 @@ torch::Tensor fuse_moe_warp_decode_entry(
   const int num_topk = topk;
   auto buffer = torch::empty({batch_size * topk, inter}, options.dtype(at::kBFloat16));
 
-  HPC_ARCH_DISPATCH(
-      "fuse_moe_blockwise.warp_decode", 90,
-      warp_decode::gate_up_async(
-          x.const_data_ptr(), gate_up_weight.const_data_ptr(), x_scale.const_data_ptr<float>(),
-          gate_up_weight_scale.const_data_ptr<float>(), topk_ids.const_data_ptr<int>(),
-          buffer.mutable_data_ptr(), num_tokens, hidden_size, intermediate_size, num_experts,
-          num_topk, expert_start, stream));
+  if (is_bf16_input) {
+    HPC_ARCH_DISPATCH(
+        "fuse_moe_blockwise.warp_decode", 90,
+        warp_decode::gate_up_bf16_async(
+            x.const_data_ptr(), gate_up_weight.const_data_ptr(),
+            gate_up_weight_scale.const_data_ptr<float>(), topk_ids.const_data_ptr<int>(),
+            buffer.mutable_data_ptr(), num_tokens, hidden_size, intermediate_size, num_experts,
+            num_topk, expert_start, stream));
+  } else {
+    HPC_ARCH_DISPATCH(
+        "fuse_moe_blockwise.warp_decode", 90,
+        warp_decode::gate_up_async(
+            x.const_data_ptr(), gate_up_weight.const_data_ptr(), x_scale->const_data_ptr<float>(),
+            gate_up_weight_scale.const_data_ptr<float>(), topk_ids.const_data_ptr<int>(),
+            buffer.mutable_data_ptr(), num_tokens, hidden_size, intermediate_size, num_experts,
+            num_topk, expert_start, stream));
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   if (fuse_quant) {
@@ -689,26 +709,27 @@ torch::Tensor fuse_moe_entry(const torch::Tensor &x, const torch::Tensor &gate_u
 }
 
 torch::Tensor fuse_moe_blockwise_entry(
-    const torch::Tensor &x, const torch::Tensor &x_scale, const torch::Tensor &gate_up_weight,
-    const torch::Tensor &gate_up_weight_scale, const torch::Tensor &down_weight,
-    const torch::Tensor &down_weight_scale, const torch::Tensor &topk_ids,
-    const torch::Tensor &topk_scale, std::optional<torch::Tensor> shared_output, int64_t rank_ep,
-    int64_t num_expert_total, std::optional<torch::Tensor> output) {
+    const torch::Tensor &x, std::optional<torch::Tensor> x_scale,
+    const torch::Tensor &gate_up_weight, const torch::Tensor &gate_up_weight_scale,
+    const torch::Tensor &down_weight, const torch::Tensor &down_weight_scale,
+    const torch::Tensor &topk_ids, const torch::Tensor &topk_scale,
+    std::optional<torch::Tensor> shared_output, int64_t rank_ep, int64_t num_expert_total,
+    std::optional<torch::Tensor> output) {
   TORCH_CHECK(num_expert_total > 0, "num_expert_total must be positive");
 
   auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+  const bool is_bf16_input = (x.dtype() == torch::kBFloat16);
 
-  TORCH_CHECK(x.dtype() == torch::kFloat8_e4m3fn &&
+  TORCH_CHECK((x.dtype() == torch::kFloat8_e4m3fn || is_bf16_input) &&
                   gate_up_weight.dtype() == torch::kFloat8_e4m3fn &&
                   down_weight.dtype() == torch::kFloat8_e4m3fn,
-              "x, gate_up_weight and down_weight dtype must be fp8_e4m3");
+              "x must be fp8_e4m3 or bfloat16; gate_up_weight and down_weight must be fp8_e4m3");
   TORCH_CHECK(topk_ids.dtype() == torch::kInt32, "topk_ids dtype must be int32");
   TORCH_CHECK(gate_up_weight_scale.dtype() == torch::kFloat32 &&
                   down_weight_scale.dtype() == torch::kFloat32 &&
                   topk_scale.dtype() == torch::kFloat32,
               "gate_up_scale, down_scale, act_and_mul_scale and topk_scale dtype must be float32");
   TORCH_CHECK(x.device().is_cuda(), "x tensor must be cuda");
-  TORCH_CHECK(x_scale.device().is_cuda(), "x_scale tensor must be cuda");
   TORCH_CHECK(gate_up_weight.device().is_cuda(), "gate_up_weight tensor must be cuda");
   TORCH_CHECK(gate_up_weight_scale.device().is_cuda(), "gate_up_weight_scale tensor must be cuda");
   TORCH_CHECK(down_weight.device().is_cuda(), "down_weight tensor must be cuda");
@@ -717,7 +738,6 @@ torch::Tensor fuse_moe_blockwise_entry(
   TORCH_CHECK(topk_scale.device().is_cuda(), "topk_scale tensor must be cuda");
 
   TORCH_CHECK(x.is_contiguous(), "x tensor must be contiguous");
-  TORCH_CHECK(x_scale.is_contiguous(), "x_scale tensor must be contiguous");
   TORCH_CHECK(gate_up_weight.is_contiguous(), "gate_up_weight tensor must be contiguous");
   TORCH_CHECK(gate_up_weight_scale.is_contiguous(),
               "gate_up_weight_scale tensor must be contiguous");
@@ -734,8 +754,17 @@ torch::Tensor fuse_moe_blockwise_entry(
   TORCH_CHECK(x.size(1) == gate_up_weight.size(2), "x and weight must share the same k");
   TORCH_CHECK(gate_up_weight.size(0) == down_weight.size(0),
               "gate_up_weight and down_weight must share the same num_expert");
-  TORCH_CHECK(x_scale.size(0) == x.size(0), "x_scale and x must share the same nun_tokens");
-  TORCH_CHECK(x_scale.size(1) == x.size(1) / 128, "x_scale must be per 128 blockwise quant");
+  if (!is_bf16_input) {
+    TORCH_CHECK(x_scale.has_value(), "x_scale is required when x is float8_e4m3fn");
+    TORCH_CHECK(x_scale->device().is_cuda(), "x_scale tensor must be cuda");
+    TORCH_CHECK(x_scale->is_contiguous(), "x_scale tensor must be contiguous");
+    TORCH_CHECK(x_scale->dim() == 2, "x_scale must be 2D");
+    TORCH_CHECK(x_scale->size(0) == x.size(0), "x_scale and x must share the same nun_tokens");
+    TORCH_CHECK(x_scale->size(1) == x.size(1) / 128, "x_scale must be per 128 blockwise quant");
+  } else {
+    TORCH_CHECK(!x_scale.has_value(), "x_scale must be None when x is bfloat16");
+    TORCH_CHECK(x.size(1) % 128 == 0, "hidden_size must be divisible by 128 for bf16 input");
+  }
   TORCH_CHECK(gate_up_weight_scale.size(1) == gate_up_weight.size(1) / 128,
               "gate_up_weight must be per 128 blockwise quant");
   TORCH_CHECK(gate_up_weight_scale.size(2) == (gate_up_weight.size(2) / 128 + 3) / 4 * 4,
@@ -777,7 +806,8 @@ torch::Tensor fuse_moe_blockwise_entry(
       get_sm_arch() == 90 && x.size(0) <= 8 &&
       is_warp_decode_shape(x.size(1), gate_up_weight.size(1) / 2, num_expert_total,
                            topk_ids.size(1)) &&
-      x_scale.dim() == 2 && gate_up_weight_scale.dim() == 3 && down_weight_scale.dim() == 3) {
+      (is_bf16_input || x_scale->dim() == 2) && gate_up_weight_scale.dim() == 3 &&
+      down_weight_scale.dim() == 3) {
     return fuse_moe_warp_decode_entry(x, x_scale, gate_up_weight, gate_up_weight_scale, down_weight,
                                       down_weight_scale, topk_ids, topk_scale, shared_output,
                                       rank_ep, num_expert_total, output);
@@ -819,10 +849,27 @@ torch::Tensor fuse_moe_blockwise_entry(
     y = torch::empty({num_tokens, hidden_size}, options.dtype(torch::kBFloat16));
     y_ptr = y.mutable_data_ptr();
   }
+  torch::Tensor x_fp8 = x;
+  torch::Tensor x_scale_t;
+  if (is_bf16_input) {
+    x_fp8 = torch::empty({num_tokens, hidden_size}, options.dtype(torch::kFloat8_e4m3fn));
+    x_scale_t = torch::empty({num_tokens, hidden_size / 128}, options.dtype(torch::kFloat32));
+    if (num_tokens > 0) {
+      HPC_ARCH_DISPATCH(
+          "fuse_moe_blockwise.quantize", 90,
+          warp_decode::quantize_async(x.const_data_ptr(), x_fp8.mutable_data_ptr(),
+                                      x_scale_t.mutable_data_ptr<float>(), num_tokens, hidden_size,
+                                      stream));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+  } else {
+    x_scale_t = *x_scale;
+  }
+
   torch::Tensor gate_up_input =
       torch::empty({num_tokens * num_topk, hidden_size}, options.dtype(torch::kFloat8_e4m3fn));
   torch::Tensor gate_up_input_scale =
-      torch::empty({x_scale.size(1), num_padded_tokens}, options.dtype(torch::kFloat32));
+      torch::empty({x_scale_t.size(1), num_padded_tokens}, options.dtype(torch::kFloat32));
   torch::Tensor gate_up_output =
       torch::empty({num_tokens * num_topk, intermediate_size}, options.dtype(torch::kBFloat16));
   torch::Tensor gate_up_tmas = torch::empty({num_experts * 2, 128}, options.dtype(torch::kInt8));
@@ -860,8 +907,8 @@ torch::Tensor fuse_moe_blockwise_entry(
     down_task_map_ptr = down_task_map.mutable_data_ptr();
   }
 
-  const auto *x_ptr = x.const_data_ptr();
-  const auto *x_scale_ptr = x_scale.const_data_ptr();
+  const auto *x_ptr = x_fp8.const_data_ptr();
+  const auto *x_scale_ptr = x_scale_t.const_data_ptr();
   const auto *topk_ids_ptr = topk_ids.const_data_ptr();
   const auto *topk_scale_ptr = topk_scale.const_data_ptr();
   const auto *gate_up_weight_ptr = gate_up_weight.const_data_ptr();
@@ -932,7 +979,7 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
   m.impl("fuse_moe_pertensor_fp8", torch::kCUDA, &hpc::fuse_moe::fuse_moe_entry);
 
   m.def(
-      "fuse_moe_blockwise(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor "
+      "fuse_moe_blockwise(Tensor x, Tensor ? x_scale, Tensor gate_up_weight, Tensor "
       "gate_up_weight_scale, "
       "Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? "
       "shared_output, "
@@ -940,7 +987,7 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
   m.impl("fuse_moe_blockwise", torch::kCUDA, &hpc::fuse_moe::fuse_moe_blockwise_entry);
 
   m.def(
-      "fuse_moe_blockwise_fp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor "
+      "fuse_moe_blockwise_fp8(Tensor x, Tensor ? x_scale, Tensor gate_up_weight, Tensor "
       "gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, "
       "Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? "
       "output) -> (Tensor)");
