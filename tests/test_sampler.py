@@ -10,6 +10,7 @@
    it supports injected ``gumbel_noise`` (bit-exact) and a ``[B]`` int64
    ``draft_token_ids`` mask.
 """
+
 import os
 import sys
 from pathlib import Path
@@ -24,9 +25,10 @@ import torch
 import hpc
 from hpc.sampler import SoftmaxPolicy
 
-
-# Vocab sizes that the cluster (fused) path supports (see the .cu launcher).
-CLUSTER_VOCAB_SIZES = [120832]
+# Representative vocab sizes covering single-token (1), tiny (< max_topk),
+# unaligned (V % 4 != 0), Hunyuan (120832), DeepSeek (129280), Qwen3 (151936),
+# and Qwen4 (248320).
+GENERAL_VOCAB_SIZES = [1, 17, 12345, 120832, 129280, 151936, 248320]
 
 
 # ===========================================================================
@@ -116,9 +118,10 @@ def ref_fused_sampler(
     tokens_out = torch.empty((B, 1), dtype=torch.int32, device=device)
     for b in range(B):
         k_b = int(tk[b].item())
-        # Kernel clamps: 0 or out-of-range -> max_topk.
+        # Kernel clamps: 0 or out-of-range -> max_topk, capped by vocab size V.
         if k_b <= 0 or k_b > max_topk:
             k_b = max_topk
+        k_b = min(k_b, V)
         vals, idx = torch.topk(work[b], k=k_b, largest=True, sorted=True)
 
         # softmax2 over top-K if AFTER_TOPK.
@@ -168,7 +171,7 @@ def ref_fused_sampler(
     return tokens_out, expected_mask
 
 
-@pytest.mark.parametrize("vocab_size", [120832])
+@pytest.mark.parametrize("vocab_size", GENERAL_VOCAB_SIZES)
 @pytest.mark.parametrize("batch_size", [1, 4])
 def test_only_logits(batch_size, vocab_size):
     torch.manual_seed(0)
@@ -183,6 +186,7 @@ def test_only_logits(batch_size, vocab_size):
     assert torch.equal(tok, ref), f"mismatch my={tok.flatten()} ref={ref.flatten()}"
 
 
+@pytest.mark.parametrize("vocab_size", [17, 12345, 120832, 248320])
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize("max_topk,topk_val", [(32, 20), (64, 50)])
 @pytest.mark.parametrize(
@@ -193,9 +197,10 @@ def test_only_logits(batch_size, vocab_size):
         (SoftmaxPolicy.AFTER_TOPK, 0.9),
     ],
 )
-def test_topk_topp_softmax_matrix(batch_size, max_topk, topk_val, softmax_policy, topp_val):
-    vocab_size = 120832
-    torch.manual_seed(1234 + max_topk + topk_val + int(topp_val * 10))
+def test_topk_topp_softmax_matrix(
+    vocab_size, batch_size, max_topk, topk_val, softmax_policy, topp_val
+):
+    torch.manual_seed(1234 + vocab_size + max_topk + topk_val + int(topp_val * 10))
     logits = torch.randn(batch_size, vocab_size, device="cuda")
     gumbel = _gumbel0_like(logits)
 
@@ -227,16 +232,17 @@ def test_topk_topp_softmax_matrix(batch_size, max_topk, topk_val, softmax_policy
     )
 
 
+@pytest.mark.parametrize("vocab_size", [17, 12345, 120832, 248320])
 @pytest.mark.parametrize("batch_size", [1, 4])
-def test_repetition_penalty_and_writeback(batch_size):
-    vocab_size = 120832
-    torch.manual_seed(7)
+@pytest.mark.parametrize("extra_mask_bytes", [0, 4])
+def test_repetition_penalty_and_writeback(vocab_size, batch_size, extra_mask_bytes):
+    torch.manual_seed(7 + vocab_size + extra_mask_bytes)
     logits = torch.randn(batch_size, vocab_size, device="cuda")
     gumbel = _gumbel0_like(logits)
 
     # MAX_BS > batch_size so writeback must honor slot_id routing.
     max_bs = batch_size + 3
-    row_bytes = (vocab_size + 7) // 8
+    row_bytes = (vocab_size + 7) // 8 + extra_mask_bytes
     penalty = torch.zeros((max_bs, row_bytes), dtype=torch.uint8, device="cuda")
     # Pre-seed random bits (checks OR semantics).
     penalty.random_(0, 256)
@@ -272,10 +278,11 @@ def test_repetition_penalty_and_writeback(batch_size):
     assert torch.equal(penalty_hpc, ref_penalty), "penalty writeback mismatch"
 
 
-def test_bf16_logits():
-    torch.manual_seed(3)
-    B, V = 2, 120832
-    logits = torch.randn(B, V, device="cuda", dtype=torch.bfloat16)
+@pytest.mark.parametrize("vocab_size", [17, 12345, 120832, 151936, 248320])
+def test_bf16_logits(vocab_size):
+    torch.manual_seed(3 + vocab_size)
+    B = 4
+    logits = torch.randn(B, vocab_size, device="cuda", dtype=torch.bfloat16)
     gumbel = _gumbel0_like(logits)
     tok = hpc.fused_sampler(
         logits,
@@ -337,13 +344,13 @@ def test_curand_smoke():
         assert tok[b, 0].item() in top20[b].tolist()
 
 
-@pytest.mark.parametrize("pad", [4, 256])
-def test_padded_logits_stride(pad):
+@pytest.mark.parametrize("vocab_size", [120832, 248320])
+@pytest.mark.parametrize("pad", [1, 4, 256])
+def test_padded_logits_stride(vocab_size, pad):
     """Padded logits: stride(0) > vocab_size. The kernel steps between rows by
     the row stride (not vocab_size), so a padded buffer yields identical token
     ids as the compact slice."""
-    vocab_size = 120832
-    torch.manual_seed(17)
+    torch.manual_seed(17 + vocab_size + pad)
     B = 4
     V_pad = vocab_size + pad
     padded = torch.randn(B, V_pad, device="cuda")
@@ -396,10 +403,24 @@ def test_error_penalty_without_slot_id():
         hpc.fused_sampler(logits, penalty_mask=penalty)
 
 
-def test_error_unsupported_vocab():
-    logits = torch.randn(1, 12345, device="cuda")
+def test_empty_batch():
+    """batch_size == 0 returns an empty [0, 1] int32 tensor on both paths."""
+    logits = torch.empty(0, 151936, device="cuda", dtype=torch.bfloat16)
+    tok_full = hpc.fused_sampler(logits, topk=20, max_topk=32, seed=42)
+    assert tok_full.shape == (0, 1)
+    assert tok_full.dtype == torch.int32
+
+    tok_temp = hpc.fused_sampler(logits, temperature=0.7, seed=42)
+    assert tok_temp.shape == (0, 1)
+    assert tok_temp.dtype == torch.int32
+
+
+def test_error_empty_vocab():
+    logits = torch.empty(1, 0, device="cuda")
     with pytest.raises((RuntimeError, ValueError)):
         hpc.fused_sampler(logits, seed=42)
+    with pytest.raises((RuntimeError, ValueError)):
+        hpc.fused_sampler(logits, temperature=0.7, seed=42)
 
 
 def test_error_bad_max_topk():
@@ -436,20 +457,22 @@ def ref_temperature_sample(
     return scores.argmax(dim=-1).to(torch.int32).view(-1, 1)
 
 
+@pytest.mark.parametrize("vocab_size", GENERAL_VOCAB_SIZES)
 @pytest.mark.parametrize("batch_size", [1, 8])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("temp_mode", ["scalar", "tensor"])
-@pytest.mark.parametrize("stride_mode", ["compact", "padded"])
-def test_fused_sampler_temperature_only_golden(batch_size, dtype, temp_mode, stride_mode):
+@pytest.mark.parametrize("stride_mode", ["compact", "padded", "padded_unaligned"])
+def test_fused_sampler_temperature_only_golden(
+    vocab_size, batch_size, dtype, temp_mode, stride_mode
+):
     """Bit-exact golden test using external Gumbel(0) noise."""
-    vocab_size = 120832
     torch.manual_seed(0xC0FFEE + batch_size * 17 + vocab_size)
 
     # Build a logits tensor, optionally with stride(0) > vocab_size (padded).
     if stride_mode == "compact":
         logits = torch.randn(batch_size, vocab_size, dtype=dtype, device="cuda")
     else:
-        pad = 128
+        pad = 128 if stride_mode == "padded" else 3
         big = torch.randn(batch_size, vocab_size + pad, dtype=dtype, device="cuda")
         logits = big[:, :vocab_size]
         assert logits.stride(0) == vocab_size + pad
@@ -507,6 +530,7 @@ def _ref_temperature_sample_with_mask(
     return scores.argmax(dim=-1).to(torch.int32).view(-1, 1)
 
 
+@pytest.mark.parametrize("vocab_size", [17, 12345, 120832, 248320])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "mask_case",
@@ -516,11 +540,10 @@ def _ref_temperature_sample_with_mask(
         "out_of_range_token",  # token ids >= vocab_size: silently ignored
     ],
 )
-def test_fused_sampler_temperature_only_with_draft_mask_golden(dtype, mask_case):
+def test_fused_sampler_temperature_only_with_draft_mask_golden(vocab_size, dtype, mask_case):
     """Bit-exact golden test for the [B]-shaped draft_token_ids arg."""
-    torch.manual_seed(0xBEEF + hash(mask_case) % 1024)
+    torch.manual_seed(0xBEEF + vocab_size + hash(mask_case) % 1024)
     batch_size = 8
-    vocab_size = 120832
 
     logits = torch.randn(batch_size, vocab_size, dtype=dtype, device="cuda")
     temperature = torch.rand(batch_size, dtype=torch.float32, device="cuda") * 1.5 + 0.3
@@ -542,7 +565,16 @@ def test_fused_sampler_temperature_only_with_draft_mask_golden(dtype, mask_case)
         # (>= vocab_size). The kernel must silently treat out-of-range as
         # no-mask (equivalent to -1).
         draft_token_ids = torch.tensor(
-            [0, -1, vocab_size, 100, vocab_size + 17, -1, 200, vocab_size * 2],
+            [
+                0,
+                -1,
+                vocab_size,
+                vocab_size // 2,
+                vocab_size + 17,
+                -1,
+                vocab_size - 1,
+                vocab_size * 2,
+            ],
             dtype=torch.int64,
             device="cuda",
         )
@@ -596,11 +628,11 @@ def test_fused_sampler_temperature_draft_mask_shape_validation():
         hpc.fused_sampler(logits, temperature=1.0, draft_token_ids=bad_dtype, seed=42)
 
 
+@pytest.mark.parametrize("vocab_size", [120832, 248320])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_fused_sampler_temperature_distribution(dtype):
+def test_fused_sampler_temperature_distribution(vocab_size, dtype):
     """Sanity test: empirical sampling frequencies track softmax(logits/T)."""
-    vocab_size = 120832
-    torch.manual_seed(1234)
+    torch.manual_seed(1234 + vocab_size)
     batch_size = 4
     # Concentrate probability on a small set of tokens so we can test with
     # modest iteration counts.

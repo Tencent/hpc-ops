@@ -26,6 +26,7 @@ torch::Tensor fused_sampler_entry(
               "logits dtype must be float32 or bfloat16");
   const int batch_size = logits.size(0);
   const int vocab_size = logits.size(1);
+  TORCH_CHECK(vocab_size > 0, "fused_sampler: vocab_size must be > 0, got ", vocab_size);
   const int64_t logits_row_stride = logits.stride(0);
   TORCH_CHECK(logits.stride(1) == 1,
               "fused_sampler: logits must have contiguous inner dim (stride(1)=1), "
@@ -46,6 +47,8 @@ torch::Tensor fused_sampler_entry(
 
   uint8_t* penalty_mask_ptr = nullptr;
   const int32_t* slot_id_ptr = nullptr;
+  int penalty_row_bytes = 0;
+  int64_t penalty_total_bytes = 0;
   if (has_penalty_mask) {
     TORCH_CHECK(penalty_mask->is_contiguous(), "penalty_mask tensor must be contiguous");
     TORCH_CHECK(penalty_mask->scalar_type() == torch::kUInt8, "penalty_mask dtype must be uint8");
@@ -64,6 +67,8 @@ torch::Tensor fused_sampler_entry(
 
     penalty_mask_ptr = penalty_mask->data_ptr<uint8_t>();
     slot_id_ptr = slot_id->data_ptr<int32_t>();
+    penalty_row_bytes = static_cast<int>(penalty_mask->size(1));
+    penalty_total_bytes = penalty_mask->numel();
   }
 
   auto check_1d_float = [&](const std::optional<torch::Tensor>& t, const char* name) {
@@ -150,13 +155,17 @@ torch::Tensor fused_sampler_entry(
     rng_seed = static_cast<uint64_t>(seed);
   }
 
+  if (batch_size == 0) {
+    return token_ids;
+  }
+
   fused_sampler_async(
       token_ids.mutable_data_ptr<int32_t>(), logits.data_ptr(), logits_dtype, penalty_mask_ptr,
-      slot_id_ptr, rp_arr, static_cast<float>(repetition_penalty_val), temp_arr,
-      static_cast<float>(temperature_val), static_cast<int>(softmax_policy), topk_ptr,
-      topk_int_bytes, static_cast<int>(topk_val), topp_arr, static_cast<float>(topp_val),
-      gumbel_noise_ptr, batch_size, vocab_size, static_cast<int>(logits_row_stride),
-      static_cast<int>(max_topk), rng_seed, stream);
+      slot_id_ptr, penalty_row_bytes, penalty_total_bytes, rp_arr,
+      static_cast<float>(repetition_penalty_val), temp_arr, static_cast<float>(temperature_val),
+      static_cast<int>(softmax_policy), topk_ptr, topk_int_bytes, static_cast<int>(topk_val),
+      topp_arr, static_cast<float>(topp_val), gumbel_noise_ptr, batch_size, vocab_size,
+      static_cast<int>(logits_row_stride), static_cast<int>(max_topk), rng_seed, stream);
 
   return token_ids;
 }
@@ -173,6 +182,8 @@ torch::Tensor fused_sampler_temperature_sample_entry(const torch::Tensor& logits
               "logits dtype must be float32 or bfloat16");
   const int batch_size = logits.size(0);
   const int vocab_size = logits.size(1);
+  TORCH_CHECK(vocab_size > 0, "fused_sampler_temperature_sample: vocab_size must be > 0, got ",
+              vocab_size);
   const int64_t logits_row_stride = logits.stride(0);
   TORCH_CHECK(logits.stride(1) == 1,
               "fused_sampler_temperature_sample: logits must have contiguous inner dim "
@@ -240,6 +251,10 @@ torch::Tensor fused_sampler_temperature_sample_entry(const torch::Tensor& logits
                 "is not provided, got seed=",
                 seed);
     rng_seed = static_cast<uint64_t>(seed);
+  }
+
+  if (batch_size == 0) {
+    return token_ids;
   }
 
   const int logits_dtype = (logits.scalar_type() == torch::kFloat32) ? 0 : 1;

@@ -20,6 +20,7 @@ namespace sampler {
 // max_topk". Low-probability tokens outside the top-`max_topk` are never drawn.
 void fused_sampler_async(int32_t* token_ids_out, const void* logits_ptr, int logits_dtype,
                          uint8_t* penalty_mask_ptr, const int32_t* slot_id_ptr,
+                         int penalty_row_bytes, int64_t penalty_total_bytes,
                          const float* repetition_penalty_ptr, float repetition_penalty_val,
                          const float* temperature_ptr, float temperature_val, int softmax_policy,
                          const void* topk_ptr, int topk_int_bytes, int topk_val,

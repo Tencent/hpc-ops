@@ -46,9 +46,17 @@ inline std::atomic<uint64_t>& launch_offset_counter() {
   return counter;
 }
 
-// Reserve the Philox `offset` base for one launch, then advance the counter.
-inline uint64_t next_launch_offset() {
-  return launch_offset_counter().fetch_add(kPerLaunchOffsetIncrement, std::memory_order_relaxed);
+// Reserve the Philox `offset` base for one launch, then advance the counter by
+// at least `kPerLaunchOffsetIncrement` (rounded up to a multiple of it so the
+// offset stream stays aligned even when a large vocab needs more than 128 draws
+// per thread).
+inline uint64_t next_launch_offset(uint64_t min_increment = kPerLaunchOffsetIncrement) {
+  uint64_t inc = kPerLaunchOffsetIncrement;
+  if (min_increment > inc) {
+    inc = ((min_increment + kPerLaunchOffsetIncrement - 1) / kPerLaunchOffsetIncrement) *
+          kPerLaunchOffsetIncrement;
+  }
+  return launch_offset_counter().fetch_add(inc, std::memory_order_relaxed);
 }
 
 }  // namespace rng
