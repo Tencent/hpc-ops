@@ -618,3 +618,60 @@ def test_bf16_direct_fallback_batch16():
     actual = hpc.fuse_moe_blockwise(x_bf16, None, gu_q, gu_s, dn_q, dn_s, ti, tw, 0, experts)
     assert actual.shape == (batch_size, hidden) and actual.dtype == torch.bfloat16
     assert torch.isfinite(actual).all()
+
+
+@pytest.mark.parametrize(
+    "case,ep",
+    [
+        (CASES[0], 2),
+        (CASES[0], 4),
+        (CASES[5], 2),
+        (CASES[5], 4),
+        (CASES[6], 2),
+    ],
+)
+@pytest.mark.parametrize("batch", [1, 4])
+def test_expert_parallel_uses_specialized_kernels(case, ep, batch):
+    _, hidden, inter, total_experts, topk = case
+    local_experts = total_experts // ep
+    weights = _make_weights(case, local_experts=local_experts)
+    args = _inputs(weights, batch, rank_ep=1)
+    start = local_experts
+    args["topk_ids"][:] = (
+        torch.arange(args["topk_ids"].numel(), device="cuda", dtype=torch.int32)
+        .view_as(args["topk_ids"])
+        % local_experts
+        + start
+    )
+    actual, kernels = _profile(args)
+    _check(actual, _reference(args))
+
+    gate_kernels = [name for name in kernels if "moe_gate_up_3d_batched_kernel" in name]
+    down_kernels = [name for name in kernels if "moe_down_3d_batched_general_kernel" in name]
+    assert gate_kernels and down_kernels, kernels
+
+    expected_gate_sig = f"{hidden}, {inter}, {topk}, true"
+    assert any(expected_gate_sig in name for name in gate_kernels), gate_kernels
+    assert not any(", 0, 0, false" in name for name in gate_kernels), gate_kernels
+
+    if inter == 512:
+        expected_down_sig = (
+            f"512, true, 32, true, {topk}, {hidden}, 8"
+            if batch == 1
+            else f"512, false, 32, true, {topk}, {hidden}, 4"
+        )
+        assert any(expected_down_sig in name for name in down_kernels), down_kernels
+        assert not any(", 0, 0, 4" in name for name in down_kernels), down_kernels
+
+    # Direct BF16 input under EP > 1 must also hit the specialized gate_up kernel.
+    xq_exact = torch.randint(-3, 4, (batch, hidden), device="cuda").to(FP8)
+    xs_exact = torch.ones((batch, hidden // GROUP), dtype=torch.float32, device="cuda")
+    ref_exact = _run(args, x=xq_exact, x_scale=xs_exact)
+    act_exact, bf16_kernels = _profile(
+        args | {"x": xq_exact.bfloat16().contiguous(), "x_scale": None}
+    )
+    assert torch.equal(act_exact, ref_exact)
+    bf16_gate_kernels = [name for name in bf16_kernels if "moe_gate_up_3d_batched_kernel" in name]
+    assert any(expected_gate_sig in name and ", true>" in name for name in bf16_gate_kernels), (
+        bf16_gate_kernels
+    )

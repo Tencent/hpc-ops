@@ -84,14 +84,14 @@ __device__ __forceinline__ void quantize_inline(const Bf16* x, uint32_t (&packed
 // General & narrow intermediate down kernel with L1::evict_first, full K-loop unrolling,
 // hoisted topk_scale, and SM90 PDL weight prefetching.
 template <int kStaticInter, bool kSplitTopk, int kSubgroup = kWarpSize, bool kFusedQuant = false,
-          int kStaticTopk = 0, int kStaticHidden = 0, int kStaticExperts = 0,
-          int kOutputs = kOutsPerWarp, bool kInterleaved = false, int kPrefetchOuts = kOutputs>
+          int kStaticTopk = 0, int kStaticHidden = 0, int kOutputs = kOutsPerWarp,
+          bool kInterleaved = false, int kPrefetchOuts = kOutputs>
 __global__ void moe_down_3d_batched_general_kernel(
     const Fp8* buffer, const Fp8* W, const float* buffer_scale, const float* w_scale,
     const int* topk_ids, const float* topk_scale, Bf16* out, const Bf16* shared_output,
     int hidden_arg, int inter_arg, int num_experts_arg, int topk_arg, int expert_start) {
   const int hidden = kStaticHidden ? kStaticHidden : hidden_arg;
-  const int num_experts = kStaticExperts ? kStaticExperts : num_experts_arg;
+  const int num_experts = num_experts_arg;
   const int topk = kStaticTopk ? kStaticTopk : topk_arg;
   constexpr int kVec = kSubgroup < kWarpSize ? 16
                        : kStaticInter == 128 ? 4
@@ -318,7 +318,7 @@ void launch_moe_down_subgroup(const void* buffer, const void* W, const float* bu
   cudaLaunchKernelEx(
       &cfg,
       moe_down_3d_batched_general_kernel<kStaticInter, kSplitTopk, kSubgroup, kFusedQuant,
-                                         kStaticTopk, 0, 0, kOutputs, kInterleaved, kPrefetchOuts>,
+                                         kStaticTopk, 0, kOutputs, kInterleaved, kPrefetchOuts>,
       static_cast<const Fp8*>(buffer), static_cast<const Fp8*>(W), buffer_scale, w_scale, topk_ids,
       topk_scale, static_cast<Bf16*>(out), static_cast<const Bf16*>(shared_output), hidden, inter,
       num_experts, topk, expert_start);
@@ -386,23 +386,21 @@ void dispatch_moe_down_narrow_topk(const void* buffer, const void* W, const floa
   }
 }
 
-template <int kHidden, int kExperts, int kTopk, bool kFusedQuant = false,
-          int kOutputsLarge = kOutsPerWarp>
+template <int kHidden, int kTopk, bool kFusedQuant = false, int kOutputsLarge = kOutsPerWarp>
 void launch_moe_down_fixed_512(const void* buffer, const void* W, const float* buffer_scale,
                                const float* w_scale, const int* topk_ids, const float* topk_scale,
                                const void* shared_output, void* out, int batch_size,
-                               int expert_start, cudaStream_t stream) {
+                               int num_experts, int expert_start, cudaStream_t stream) {
   cudaLaunchAttribute attr[1];
   if (batch_size <= 2) {
     const dim3 grid(batch_size, kHidden / kFixed512SmallBatchOutputs);
     auto cfg = make_pdl_config(grid, dim3(kTopk * kWarpSize), 0, stream, attr);
     cudaLaunchKernelEx(&cfg,
                        moe_down_3d_batched_general_kernel<512, true, kWarpSize, kFusedQuant, kTopk,
-                                                          kHidden, kExperts,
-                                                          kFixed512SmallBatchOutputs>,
+                                                          kHidden, kFixed512SmallBatchOutputs>,
                        static_cast<const Fp8*>(buffer), static_cast<const Fp8*>(W), buffer_scale,
                        w_scale, topk_ids, topk_scale, static_cast<Bf16*>(out),
-                       static_cast<const Bf16*>(shared_output), kHidden, 512, kExperts, kTopk,
+                       static_cast<const Bf16*>(shared_output), kHidden, 512, num_experts, kTopk,
                        expert_start);
   } else {
     const dim3 grid(batch_size, kHidden / kOutputsLarge / kWarpsPerCta);
@@ -410,10 +408,10 @@ void launch_moe_down_fixed_512(const void* buffer, const void* W, const float* b
     cudaLaunchKernelEx(
         &cfg,
         moe_down_3d_batched_general_kernel<512, false, kWarpSize, kFusedQuant, kTopk, kHidden,
-                                           kExperts, kOutputsLarge>,
+                                           kOutputsLarge>,
         static_cast<const Fp8*>(buffer), static_cast<const Fp8*>(W), buffer_scale, w_scale,
         topk_ids, topk_scale, static_cast<Bf16*>(out), static_cast<const Bf16*>(shared_output),
-        kHidden, 512, kExperts, kTopk, expert_start);
+        kHidden, 512, num_experts, kTopk, expert_start);
   }
 }
 
@@ -426,22 +424,22 @@ bool dispatch_fixed_512(const void* buffer, const void* W, const float* buffer_s
                         int num_experts, int topk, int expert_start, cudaStream_t stream) {
   if (batch_size > 8) return false;
   constexpr int kH2048OutputsLarge = kFusedQuant ? 4 : 8;
-  if (hidden == 2048 && num_experts == 256 && topk == 8) {
-    launch_moe_down_fixed_512<2048, 256, 8, kFusedQuant, kH2048OutputsLarge>(
+  if (hidden == 2048 && topk == 8) {
+    launch_moe_down_fixed_512<2048, 8, kFusedQuant, kH2048OutputsLarge>(
         buffer, W, buffer_scale, w_scale, topk_ids, topk_scale, shared_output, out, batch_size,
-        expert_start, stream);
+        num_experts, expert_start, stream);
     return true;
   }
-  if (hidden == 3072 && num_experts == 256 && topk == 8) {
-    launch_moe_down_fixed_512<3072, 256, 8, kFusedQuant, 4>(
+  if (hidden == 3072 && topk == 8) {
+    launch_moe_down_fixed_512<3072, 8, kFusedQuant, 4>(
         buffer, W, buffer_scale, w_scale, topk_ids, topk_scale, shared_output, out, batch_size,
-        expert_start, stream);
+        num_experts, expert_start, stream);
     return true;
   }
-  if (hidden == 2048 && num_experts == 512 && topk == 10) {
-    launch_moe_down_fixed_512<2048, 512, 10, kFusedQuant, kH2048OutputsLarge>(
+  if (hidden == 2048 && topk == 10) {
+    launch_moe_down_fixed_512<2048, 10, kFusedQuant, kH2048OutputsLarge>(
         buffer, W, buffer_scale, w_scale, topk_ids, topk_scale, shared_output, out, batch_size,
-        expert_start, stream);
+        num_experts, expert_start, stream);
     return true;
   }
   return false;
