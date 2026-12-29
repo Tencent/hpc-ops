@@ -77,12 +77,11 @@ def naive_gather_expert_inputs(x, x_scale, topk_ids, num_expert, rank_ep):
 
 def naive_group_gemm(x, w, num_tokens_per_expert, cu_num_tokens_per_expert, xscale, wscale):
 
-    m, k = x.shape
+    m = x.size(0)
     num_group, n, _ = w.shape
 
-    m_pergroup = m // num_group
-
     y = torch.zeros((m, n), dtype=torch.bfloat16, device=x.device)
+    unit_scale = torch.ones(1, dtype=torch.float32, device=x.device)
 
     for i in range(num_group):
         start_idx = int(cu_num_tokens_per_expert[i].item())
@@ -95,40 +94,35 @@ def naive_group_gemm(x, w, num_tokens_per_expert, cu_num_tokens_per_expert, xsca
 
         m = x_group.size(0)
         n = w_group.size(0)
-        k = x_group.size(1)
-
-        x_scale_group = xscale[start_idx:end_idx]  # (m, k / 128)
-        w_scale_group = wscale[i]  # (n/128, 64)
-        w_scale_group = w_scale_group[:, : k // 128]
 
         assert x_group.size(1) == w_group.size(1)
+        # Keep scale boundaries at multiples of 128 even when the last K block is short.
+        x_chunks = x_group.split(128, dim=1)
+        w_chunks = w_group.split(128, dim=1)
+        num_tile_k = len(x_chunks)
+        x_scale_group = xscale[start_idx:end_idx]
+        w_scale_group = wscale[i, :, :num_tile_k]
         assert w_scale_group.size(0) == w_group.size(0) // 128
-        assert w_scale_group.size(1) == w_group.size(1) // 128
+        assert w_scale_group.size(1) == num_tile_k
 
         output = torch.zeros((m, n), dtype=torch.float32, device=x_group.device)
 
         num_tile_n = n // 128
-        num_tile_k = k // 128
-
-        x_chunks = torch.chunk(x_group, num_tile_k, dim=1)
-        w_chunks = torch.chunk(w_group, num_tile_k, dim=1)
 
         for n in range(num_tile_n):
             tmp = torch.zeros((m, 128), dtype=torch.float32, device=x_group.device)
             for k in range(num_tile_k):
-                x_i = x_chunks[k]  # （m, 128)
+                x_i = x_chunks[k]
                 x_scale_i = x_scale_group[:, k]  # (m, 1)
                 w_scale_i = w_scale_group[n, k]  # (1)
                 assert x_scale_i.size(0) == x_i.size(0)
                 assert w_scale_i.numel() == 1
 
-                w_chunk = w_chunks[k]  # (n, 128)
-                w_i = w_chunk[n * 128 : (n + 1) * 128].t()  # (128, 128)
-
-                scale_a = torch.tensor([1.0], dtype=torch.float32, device="cuda")
-                scale_b = torch.tensor([1.0], dtype=torch.float32, device="cuda")
-
-                gemm_output = torch._scaled_mm(x_i, w_i, scale_a, scale_b, out_dtype=torch.float32)
+                w_chunk = w_chunks[k]
+                w_i = w_chunk[n * 128 : (n + 1) * 128].t()
+                gemm_output = torch._scaled_mm(
+                    x_i, w_i, unit_scale, unit_scale, out_dtype=torch.float32
+                )
                 tmp += gemm_output * x_scale_i.unsqueeze(1) * w_scale_i
             output[:, n * 128 : (n + 1) * 128] = tmp
 
@@ -260,6 +254,32 @@ def naive_fuse_moe_blockwise_fp8(
     y = naive_reduce(down_output, topk_pos, topk_scale, shared_output)
 
     return y
+
+
+@pytest.mark.parametrize("k", [192, 256])
+def test_naive_group_gemm_scale_boundary(k):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x = torch.zeros((16, k), device=device)
+    w = torch.zeros((1, 128, k), device=device)
+    # Isolate the last column of block 0 and the first column of block 1.
+    x[0, 127] = x[1, 128] = 1
+    w[0, 0, 127:129] = 1
+    xscale = torch.tensor([[1.0, 2.0]], device=device).expand(16, -1)
+    wscale = torch.tensor([[[1.0, 3.0, 1.0, 1.0]]], device=device)
+
+    y = naive_group_gemm(
+        x.to(torch.float8_e4m3fn),
+        w.to(torch.float8_e4m3fn),
+        torch.tensor([16], device=device),
+        torch.tensor([0, 16], device=device),
+        xscale,
+        wscale,
+    )
+
+    expected = torch.zeros_like(y)
+    expected[0, 0] = 1
+    expected[1, 0] = 6
+    torch.testing.assert_close(y, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("num_tokens", [128, 1024, 2048, 4096])
