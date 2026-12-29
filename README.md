@@ -158,6 +158,7 @@ softmax statistics to reduce vocabulary reads and fixed launch overhead.
 | Attention | Prefill / decode attention, paged KV cache, dynamic decode scheduling | Online LLM serving with variable request lengths | BF16 / FP8 | `hpc/attention.py` |
 | Attention | Block-sparse prefill attention | Long-context prefill with block-level sparse masks and paged KV cache | FP8 | `hpc/attention.py`, `hpc/stem.py` |
 | GEMM | BF16 x FP32 GEMM | MoE router GEMM, sparse/linear attention state-compress GEMM | BF16 x FP32 | `hpc/gemm.py` |
+| GEMM | Block-32 FP8 projection | SM90 decode and verification, M=1–8, (N, K)=(32768, 1280) or (5120, 8192) | E4M3 × E4M3 → BF16 | `hpc.gemm_fp8_block32` |
 | Grouped GEMM | FP8 grouped GEMM | Expert-parallel and grouped expert matmul | FP8 | `hpc/group_gemm.py` |
 | Fused MoE | Fused FP8 MoE pipeline | Low-latency MoE inference under TP/EP shapes | FP8 | `hpc/fuse_moe.py` |
 | Communication | Fused AllReduce + Residual + RMSNorm | Tensor-parallel post-GEMM fusion | BF16 | `hpc/allreduce.py` |

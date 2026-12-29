@@ -1,6 +1,8 @@
 // Copyright (C) 2026 Tencent.
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime_api.h>
 #include <torch/all.h>
 #include <torch/library.h>
@@ -84,6 +86,44 @@ inline KernelConfig select_config(int m, int n, int k, bool use_splitk) {
 }
 
 }  // namespace
+
+torch::Tensor gemm_fp8_block32_entry(const torch::Tensor &x, const torch::Tensor &weight,
+                                     const torch::Tensor &x_scale,
+                                     const torch::Tensor &weight_scale) {
+  for (const auto *t : {&x, &weight, &x_scale, &weight_scale}) {
+    TORCH_CHECK(t->is_cuda() && t->device() == x.device(),
+                "all projection tensors must be on the same CUDA device");
+    TORCH_CHECK(t->dim() == 2 && t->is_contiguous(), "expected contiguous 2D tensors");
+  }
+  TORCH_CHECK(x.dtype() == torch::kFloat8_e4m3fn && weight.dtype() == torch::kFloat8_e4m3fn,
+              "x and weight must be float8_e4m3fn");
+  TORCH_CHECK(x_scale.dtype() == torch::kFloat32 && weight_scale.dtype() == torch::kFloat32,
+              "scales must be float32");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x.const_data_ptr()) % 8 == 0 &&
+                  reinterpret_cast<uintptr_t>(weight.const_data_ptr()) % 8 == 0,
+              "x and weight must be 8-byte aligned");
+  const auto m = x.size(0);
+  const auto n = weight.size(0);
+  const auto k = x.size(1);
+  TORCH_CHECK(m >= 1 && m <= 8, "expected 1 to 8 rows");
+  TORCH_CHECK(weight.size(1) == k && ((n == 32768 && k == 1280) || (n == 5120 && k == 8192)),
+              "expected matching K and (N, K) of (32768, 1280) or (5120, 8192)");
+  TORCH_CHECK(x_scale.size(0) == m && x_scale.size(1) == k / 32,
+              "x_scale must have shape [M, K/32]");
+  TORCH_CHECK(weight_scale.size(0) == n / 32 && weight_scale.size(1) == k / 32,
+              "weight_scale must have shape [N/32, K/32]");
+
+  const c10::cuda::CUDAGuard guard(x.device());
+  auto y = torch::empty({m, n}, x.options().dtype(torch::kBFloat16));
+  auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+  HPC_ARCH_DISPATCH(
+      "gemm_fp8_block32", 90,
+      gemm_fp8_block32_async(x.const_data_ptr(), weight.const_data_ptr(),
+                             x_scale.const_data_ptr<float>(), weight_scale.const_data_ptr<float>(),
+                             y.mutable_data_ptr(), m, n, k, stream));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return y;
+}
 
 torch::Tensor gemm_bf16xfp32_entry(const torch::Tensor &x, const torch::Tensor &w_high,
                                    const torch::Tensor &w_low, double scale, bool use_fp32_output,
@@ -190,6 +230,9 @@ torch::Tensor gated_mla_gemm_entry(const torch::Tensor &x, const torch::Tensor &
 }  // namespace hpc
 
 TORCH_LIBRARY_FRAGMENT(hpc, m) {
+  m.def("gemm_fp8_block32(Tensor x, Tensor weight, Tensor x_scale, Tensor weight_scale) -> Tensor");
+  m.impl("gemm_fp8_block32", torch::kCUDA, &hpc::gemm::gemm_fp8_block32_entry);
+
   m.def(
       "gemm_bf16xfp32(Tensor x, Tensor w_high, Tensor w_low, "
       "float scale, bool use_fp32_output, bool use_splitk, Tensor? split_flag) -> (Tensor)");
