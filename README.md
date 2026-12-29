@@ -160,6 +160,7 @@ softmax statistics to reduce vocabulary reads and fixed launch overhead.
 | GEMM | BF16 x FP32 GEMM | MoE router GEMM, sparse/linear attention state-compress GEMM | BF16 x FP32 | `hpc/gemm.py` |
 | Grouped GEMM | FP8 grouped GEMM | Expert-parallel and grouped expert matmul | FP8 | `hpc/group_gemm.py` |
 | Fused MoE | Fused FP8 MoE pipeline | Low-latency MoE inference under TP/EP shapes | FP8 | `hpc/fuse_moe.py` |
+| Fused MoE | Compact MXFP4 experts | SM120, 64-wide intermediate alignment, e.g. 288 → 320 | MXFP8 × MXFP4 | `hpc.pack_mxfp4_moe_weights`, `hpc.fuse_moe_mxfp8` |
 | Communication | Fused AllReduce + Residual + RMSNorm | Tensor-parallel post-GEMM fusion | BF16 | `hpc/allreduce.py` |
 | Sampling | Fused sampler | Decode-step token sampling | BF16 / FP32 | `hpc/sampler.py` |
 | Normalization / RoPE / activation | RMSNorm, RoPE + KV store, activation quantization | Common LLM layer utilities | BF16 / FP8 | `hpc/normalization.py`, `hpc/rope.py`, `hpc/act.py` |

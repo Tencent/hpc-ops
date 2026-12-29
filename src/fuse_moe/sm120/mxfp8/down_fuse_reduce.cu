@@ -37,7 +37,9 @@ static bool launch_down(void *y_ptr, const void *a_ptr, const void *a_scale_ptr,
   constexpr int kSFBlockBytes = Config::kSFBlockBytes;
 
   int m_pad = max_tiles * kTileM;
-  int num_tile_k = k / kTileK;
+  // The data descriptors retain the physical width. Only the scales have
+  // a full layout_128x4 block for the final 64 elements of a compact row.
+  int num_tile_k = (k + kTileK - 1) / kTileK;
   int num_sf_m = (m_pad + kSFBlockM - 1) / kSFBlockM;
 
   // a: tile-aligned (m_pad, k), w: (n, k, num_group). y is written by the epilogue's atomic add,

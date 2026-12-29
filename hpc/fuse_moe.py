@@ -260,6 +260,68 @@ def fuse_moe_blockwise(
     )
 
 
+def pack_mxfp4_moe_weights(
+    gate_up_weight: Tensor,
+    gate_up_scale: Tensor,
+    down_weight: Tensor,
+    down_scale: Tensor,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Prepare packed MXFP4 experts once at load time for fuse_moe_mxfp8.
+
+    Inputs are row-major uint8 tensors. Weights contain two E2M1 values per
+    byte, low nibble first. Scale bytes are UE8M0, one per 32 values.
+    For E experts, hidden H and local intermediate I, pass [E, 2*I, H/2]
+    in [gate; up] order, [E, 2*I, H/32], [E, H, I/2] and [E, H, I/32].
+    H must be a multiple of 128 and I a multiple of 32.
+
+    Returns the four weight arguments in operator order. Each half is padded
+    independently to a multiple of 64 before gate/up interleaving. For I=288
+    this stores 640 gate/up rows and 320 down columns per expert.
+    """
+    for t in (gate_up_weight, gate_up_scale, down_weight, down_scale):
+        if t.dtype != torch.uint8 or t.ndim != 3 or t.device != down_weight.device:
+            raise ValueError("expected 3D uint8 tensors on one device")
+    e, h, packed_k = down_weight.shape
+    inter = 2 * packed_k
+    if min(e, h, inter) == 0 or h % 128 or inter % 32:
+        raise ValueError(
+            "expected positive dimensions, hidden % 128 == 0 and intermediate % 32 == 0"
+        )
+    if gate_up_weight.shape != (e, 2 * inter, h // 2):
+        raise ValueError("gate_up_weight must have shape [E, 2*I, H/2]")
+    if gate_up_scale.shape != (e, 2 * inter, h // 32) or down_scale.shape != (e, h, inter // 32):
+        raise ValueError("expected one scale per 32 weight elements")
+
+    width = (inter + 63) // 64 * 64
+
+    def interleave(t, fill):
+        # Write directly into [gate16, up16, ...] so no padded dense copy is needed.
+        out = t.new_full((e, width // 16, 2, 16, t.size(2)), fill)
+        out[:, : inter // 16].copy_(t.reshape(e, 2, inter // 16, 16, -1).transpose(1, 2))
+        return out.view(e, 2 * width, -1)
+
+    def swizzle(t):
+        # layout_128x4 stores complete 512-byte blocks, including a short final K tile.
+        rows, cols = t.shape[1:]
+        if cols % 4:
+            t = torch.nn.functional.pad(t, (0, 4 - cols % 4), value=127)
+        return (
+            t.reshape(e, rows // 128, 4, 32, -1, 4)
+            .permute(0, 1, 4, 3, 2, 5)
+            .contiguous()
+            .view(e, rows, -1)
+        )
+
+    if width != inter:
+        down_weight = torch.nn.functional.pad(down_weight, (0, (width - inter) // 2))
+    return (
+        interleave(gate_up_weight, 0),
+        swizzle(interleave(gate_up_scale, 127)),
+        down_weight.contiguous(),
+        swizzle(down_scale),
+    )
+
+
 def fuse_moe_mxfp8(
     x: Tensor,
     x_scale: Tensor,
@@ -290,7 +352,8 @@ def fuse_moe_mxfp8(
             e2m1 [num_expert_local, hidden, intermediate//2] (mxfp4). Must share precision with
             gate_up_weight.
         down_weight_scale: uint8 UE8M0 in ``layout_128x4`` of
-            [num_expert_local, hidden, intermediate//32]
+            [num_expert_local, hidden, intermediate//32], padding the scale
+            columns to a multiple of four before swizzling.
         topk_ids: int32, [num_seq, num_topk], GLOBAL expert ids (out-of-rank ids are filtered)
         topk_scale: float32, [num_seq, num_topk]
         rank_ep: int -- this rank within the EP group
@@ -304,8 +367,10 @@ def fuse_moe_mxfp8(
         bf16 tensor [num_seq, hidden]
 
     Note:
-        hidden and intermediate must be multiples of 128, x 16B aligned, num_expert_local at
-        most 512, and mxfp4 weights 32B aligned. The top-k reduce is fused into the down
+        hidden must be a multiple of 128. The intermediate width must be a multiple of
+        64 for mxfp4 or 128 for mxfp8. See ``pack_mxfp4_moe_weights`` for load-time packing.
+        x must be 16B aligned, num_expert_local at most 512, and mxfp4 weights 32B aligned.
+        The top-k reduce is fused into the down
         epilogue as a bf16 atomic add, so the output is not bit-reproducible across runs.
     """
     return torch.ops.hpc.fuse_moe_mxfp8(

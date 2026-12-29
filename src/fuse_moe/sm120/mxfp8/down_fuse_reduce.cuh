@@ -133,12 +133,13 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
   auto sSFB = make_tensor(make_smem_ptr(shm_sfb), SLayoutSFB{});
 
   // gmem
+  const int num_tile_k = (k + kTileK - 1) / kTileK;
   auto gA = tma_a.get_tma_tensor(make_shape(m_pad, k));
   auto gB = tma_b.get_tma_tensor(make_shape(n, k, num_group));
   auto gSFA = tma_sfa.get_tma_tensor(
-      make_shape(Int<4>{}, Int<128>{}, (m_pad + kSFBlockM - 1) / kSFBlockM, k / kTileK));
+      make_shape(Int<4>{}, Int<128>{}, (m_pad + kSFBlockM - 1) / kSFBlockM, num_tile_k));
   auto gSFB = tma_sfb.get_tma_tensor(
-      make_shape(Int<4>{}, Int<128>{}, n / kSFBlockM, k / kTileK, num_group));
+      make_shape(Int<4>{}, Int<128>{}, n / kSFBlockM, num_tile_k, num_group));
 
   // tma
   auto btma_a = tma_a.get_slice(0);
@@ -157,8 +158,6 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 
   auto tSFBg = btma_sfb.partition_S(gSFB);  // (V, 1, 1, N / 128, K, G)
   auto tSFBs = btma_sfb.partition_D(sSFB);  // (V, 1, 1, 1, kStageAB)
-
-  int num_tile_k = k / kTileK;
 
   // A + B + SFA + SFB
   constexpr int kTransactionBytes =
@@ -394,6 +393,13 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 
 #pragma unroll
           for (int ik = 0; ik < (kNumValidM > 0 ? kTileK / 32 : 0); ik++) {
+            // The last two UE8M0 bytes in a half tile are padding. Never
+            // multiply by them, even if the caller filled them with NaN.
+            if constexpr (Config::kIsFp4W) {
+              if (ik >= 2 && itile_k * kTileK + ik * 32 >= k) {
+                continue;
+              }
+            }
 #pragma unroll
             for (int im = 0; im < kNumValidM; im++) {
               cute::copy(tiled_copy_a, tAsA(_, im, ik, ismem_read), tArA(_, im, ik));
