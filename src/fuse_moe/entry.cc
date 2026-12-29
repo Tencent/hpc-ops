@@ -727,9 +727,15 @@ torch::Tensor fuse_moe_mxfp8_entry(
                   static_cast<int64_t>(num_experts) * 2 * intermediate_size * (hidden_size / 32),
               "gate_up_weight_scale must be layout_128x4 of [num_expert_local, 2 * "
               "intermediate, hidden / 32]");
-  TORCH_CHECK(down_weight.size(0) == num_experts && down_weight.size(1) == hidden_size &&
-                  down_weight.size(2) == intermediate_size / w_pack,
-              "down_weight must be [num_expert_local, hidden, intermediate (/ 2 for mxfp4)]");
+  // The FP4 TMA descriptor needs a multiple of 128 values in its inner dimension.
+  // Check the paired shape explicitly so a row-major tensor cannot be misread.
+  const int down_rows = intermediate_size % 128 == 0 ? 1 : 2;
+  TORCH_CHECK(down_weight.size(0) == num_experts &&
+                  down_weight.size(1) == hidden_size / down_rows &&
+                  down_weight.size(2) == intermediate_size / w_pack * down_rows,
+              "down_weight must be [", num_experts, ", ", hidden_size / down_rows, ", ",
+              intermediate_size / w_pack * down_rows, "]",
+              down_rows == 2 ? " with paired rows from pack_mxfp4_moe_weights" : "");
   TORCH_CHECK(down_weight_scale.numel() ==
                   static_cast<int64_t>(num_experts) * hidden_size * down_scale_cols,
               "down_weight_scale must use layout_128x4 with ", down_scale_cols,

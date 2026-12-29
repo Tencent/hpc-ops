@@ -276,7 +276,9 @@ def pack_mxfp4_moe_weights(
 
     Returns the four weight arguments in operator order. Each half is padded
     independently to a multiple of 64 before gate/up interleaving. For I=288
-    this stores 640 gate/up rows and 320 down columns per expert.
+    this stores 640 gate/up rows and 320 down columns per expert. When the
+    padded width is not a multiple of 128, down weights pair rows r and r+64
+    within each 128-row tile. Down scales stay in logical row order.
     """
     for t in (gate_up_weight, gate_up_scale, down_weight, down_scale):
         if t.dtype != torch.uint8 or t.ndim != 3 or t.device != down_weight.device:
@@ -312,7 +314,14 @@ def pack_mxfp4_moe_weights(
             .view(e, rows, -1)
         )
 
-    if width != inter:
+    if width % 128:
+        # TMA 16U4_ALIGN16B requires a multiple of 128 values in the inner
+        # dimension. Pack two half-tile rows together without rounding up K.
+        pairs = down_weight.new_zeros((e, h // 128, 64, 2, width // 2))
+        rows = down_weight.reshape(e, h // 128, 2, 64, packed_k)
+        pairs[..., :packed_k].copy_(rows.transpose(2, 3))
+        down_weight = pairs.view(e, h // 2, width)
+    elif width != inter:
         down_weight = torch.nn.functional.pad(down_weight, (0, (width - inter) // 2))
     return (
         interleave(gate_up_weight, 0),
@@ -349,8 +358,9 @@ def fuse_moe_mxfp8(
         gate_up_weight_scale: uint8 UE8M0 in flashinfer ``layout_128x4`` of
             [num_expert_local, 2 * intermediate, hidden//32], interleaved like the weight.
         down_weight: fp8_e4m3 [num_expert_local, hidden, intermediate] (mxfp8) or uint8 packed
-            e2m1 [num_expert_local, hidden, intermediate//2] (mxfp4). Must share precision with
-            gate_up_weight.
+            e2m1 [num_expert_local, hidden, intermediate//2] (mxfp4). For mxfp4 with
+            intermediate % 128 == 64, pass the paired [num_expert_local, hidden//2, intermediate]
+            tensor returned by ``pack_mxfp4_moe_weights``. Must share precision with gate_up_weight.
         down_weight_scale: uint8 UE8M0 in ``layout_128x4`` of
             [num_expert_local, hidden, intermediate//32], padding the scale
             columns to a multiple of four before swizzling.

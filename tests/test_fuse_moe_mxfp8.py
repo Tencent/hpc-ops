@@ -311,18 +311,26 @@ def test_fuse_moe_mxfp8_output(num_seq, shared_kind, with_output):
     )
 
 
-@pytest.mark.parametrize("num_seq,inter", [(17, 288), (90, 288), (160, 320), (17, 384)])
+@pytest.mark.parametrize("num_seq,inter", [(17, 64), (17, 288), (90, 288), (160, 320), (17, 384)])
 def test_compact_mxfp4_experts(num_seq, inter):
     hidden, experts = 1024, 16
     x, gu, down, ids, scores = make_inputs(num_seq, hidden, inter, experts, experts, w_fp4=True)
     packed = hpc.pack_mxfp4_moe_weights(*gu, *down)
-    width = 384 if inter == 384 else 320
+    width = 320 if inter == 288 else inter
     assert packed[0].shape == (experts, 2 * width, hidden // 2)
-    assert packed[2].shape == (experts, hidden, width // 2)
-    assert packed[3].shape == (experts, hidden, 12)
-    if width == 320:
+    assert packed[3].shape == (experts, hidden, 4 if width == 64 else 12)
+    if width % 128:
+        assert packed[2].shape == (experts, hidden // 2, width)
+        pairs = packed[2].view(experts, hidden // 128, 64, 2, width // 2)
+        rows = pairs.transpose(2, 3).reshape(experts, hidden, width // 2)
+        assert torch.equal(rows[..., : inter // 2], down[0])
+        assert torch.count_nonzero(rows[..., inter // 2 :]) == 0
+        with pytest.raises(RuntimeError, match="paired rows"):
+            hpc.fuse_moe_mxfp8(x[0], x[1], *packed[:2], rows, packed[3], ids, scores, 0, experts)
         # The last two bytes of the final scale word are outside the packed row.
-        packed[3].view(experts, hidden // 128, 3, 32, 4, 4)[:, :, -1, :, :, 2:] = 255
+        packed[3].view(experts, hidden // 128, -1, 32, 4, 4)[:, :, -1, :, :, 2:] = 255
+    else:
+        assert torch.equal(packed[2], down[0])
     actual = hpc.fuse_moe_mxfp8(x[0], x[1], *packed, ids, scores, 0, experts)
     expected = torch_ref(x, gu, down, ids, scores, None, 0, float("inf"))
     assert torch.isfinite(actual).all()

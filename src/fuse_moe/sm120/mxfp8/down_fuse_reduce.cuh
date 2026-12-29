@@ -62,7 +62,8 @@ __device__ __forceinline__ uint4 epi_transpose(const uint32_t (&pairs)[4], uint4
   return v;
 }
 
-template <typename Config, typename TmaA, typename TmaB, typename TmaSFA, typename TmaSFB>
+template <typename Config, int kRowPack, typename TmaA, typename TmaB, typename TmaSFA,
+          typename TmaSFB>
 __global__ void __launch_bounds__(Config::kNumThreads, 1)
     down_fuse_reduce_kernel(const __grid_constant__ TmaA tma_a, const __grid_constant__ TmaB tma_b,
                             const __grid_constant__ TmaSFA tma_sfa,
@@ -135,7 +136,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
   // gmem
   const int num_tile_k = (k + kTileK - 1) / kTileK;
   auto gA = tma_a.get_tma_tensor(make_shape(m_pad, k));
-  auto gB = tma_b.get_tma_tensor(make_shape(n, k, num_group));
+  auto gB = tma_b.get_tma_tensor(make_shape(n / kRowPack, k * kRowPack, num_group));
   auto gSFA = tma_sfa.get_tma_tensor(
       make_shape(Int<4>{}, Int<128>{}, (m_pad + kSFBlockM - 1) / kSFBlockM, num_tile_k));
   auto gSFB = tma_sfb.get_tma_tensor(
@@ -150,8 +151,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
   auto tAg = btma_a.partition_S(gA);  // (V, M, K)
   auto tAs = btma_a.partition_D(sA);  // (V, M, K, kStageAB)
 
-  auto tBg = btma_b.partition_S(gB);  // (V, N, K, G)
-  auto tBs = btma_b.partition_D(sB);  // (V, N, K, kStageAB)
+  auto tBs = btma_b.partition_D(sB);  // (V, kRowPack, 1, kStageAB)
 
   auto tSFAg = btma_sfa.partition_S(gSFA);  // (V, 1, 1, M / 128, K)
   auto tSFAs = btma_sfa.partition_D(sSFA);  // (V, 1, 1, kStageAB)
@@ -269,6 +269,17 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
           break;
         }
 
+        // The two 64-row loads restore the original N order in shared memory
+        // with the same total transaction bytes as one 128-row load.
+        auto load_b = [&](int tile_k, int stage) {
+#pragma unroll
+          for (int part = 0; part < kRowPack; ++part) {
+            auto src = domain_offset(make_coord(0, part * k, 0), gB);
+            auto tBg = btma_b.partition_S(src);
+            cute::copy(tma_b.with(shmab_readable[stage], 0, w_cache_hint),
+                       tBg(_, itile_n, tile_k, igroup), tBs(_, part, 0, stage));
+          }
+        };
         int itile_k = 0;
         if (!dep_ready) {
           // The first stages are still free: fill their B/SFB now, A/SFA once gate_up is done.
@@ -276,8 +287,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 #pragma unroll 1
           for (; itile_k < num_pre; itile_k++) {
             set_barrier_transaction_bytes(shmab_readable[itile_k], kTransactionBytes);
-            cute::copy(tma_b.with(shmab_readable[itile_k], 0, w_cache_hint),
-                       tBg(_, itile_n, itile_k, igroup), tBs(_, 0, 0, itile_k));
+            load_b(itile_k, itile_k);
             cute::copy(tma_sfb.with(shmab_readable[itile_k]),
                        tSFBg(_, 0, 0, itile_n, itile_k, igroup), tSFBs(_, 0, 0, 0, itile_k));
           }
@@ -302,8 +312,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 
           cute::copy(tma_a.with(shmab_readable[ismem_write], 0, a_cache_hint),
                      tAg(_, itile_mg, itile_k), tAs(_, 0, 0, ismem_write));
-          cute::copy(tma_b.with(shmab_readable[ismem_write], 0, w_cache_hint),
-                     tBg(_, itile_n, itile_k, igroup), tBs(_, 0, 0, ismem_write));
+          load_b(itile_k, ismem_write);
           cute::copy(tma_sfa.with(shmab_readable[ismem_write], 0, a_cache_hint),
                      tSFAg(_, 0, 0, itile_mg / kTilePerSFBlock, itile_k),
                      tSFAs(_, 0, 0, ismem_write));
@@ -393,10 +402,10 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 
 #pragma unroll
           for (int ik = 0; ik < (kNumValidM > 0 ? kTileK / 32 : 0); ik++) {
-            // The last two UE8M0 bytes in a half tile are padding. Never
-            // multiply by them, even if the caller filled them with NaN.
-            if constexpr (Config::kIsFp4W) {
-              if (ik >= 2 && itile_k * kTileK + ik * 32 >= k) {
+            // The final 64 values come from the next half of the pair or
+            // TMA zero fill. Neither they nor their scale slots enter MMA.
+            if constexpr (kRowPack == 2) {
+              if (ik >= 2 && itile_k == num_tile_k - 1) {
                 continue;
               }
             }

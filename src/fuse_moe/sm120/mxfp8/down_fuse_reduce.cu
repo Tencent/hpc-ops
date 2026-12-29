@@ -16,7 +16,7 @@ namespace fuse_moe {
 
 using namespace cute;  // NOLINT
 
-template <int kTileM_, typename TW>
+template <int kTileM_, typename TW, int kRowPack>
 static bool launch_down(void *y_ptr, const void *a_ptr, const void *a_scale_ptr, const void *w_ptr,
                         const void *w_scale_ptr, const void *permuted_topk_scale_ptr,
                         const void *seqlens_ptr, const void *cu_seqlens_ptr, const void *tiles_ptr,
@@ -37,8 +37,7 @@ static bool launch_down(void *y_ptr, const void *a_ptr, const void *a_scale_ptr,
   constexpr int kSFBlockBytes = Config::kSFBlockBytes;
 
   int m_pad = max_tiles * kTileM;
-  // The data descriptors retain the physical width. Only the scales have
-  // a full layout_128x4 block for the final 64 elements of a compact row.
+  // Scales keep a full layout_128x4 block for the final 64 elements.
   int num_tile_k = (k + kTileK - 1) / kTileK;
   int num_sf_m = (m_pad + kSFBlockM - 1) / kSFBlockM;
 
@@ -46,11 +45,13 @@ static bool launch_down(void *y_ptr, const void *a_ptr, const void *a_scale_ptr,
   // so it needs no descriptor.
   auto A = make_tensor(make_gmem_ptr(reinterpret_cast<const TA *>(a_ptr)), make_shape(m_pad, k),
                        make_stride(static_cast<int64_t>(k), Int<1>{}));
-  // W's gmem is read as TW: for fp4 make_tma_copy computes strides at 4 bits per element and
-  // picks 16U4_ALIGN16B to expand it into shared memory.
-  auto W =
-      make_tensor(make_gmem_ptr(reinterpret_cast<const TW *>(w_ptr)), make_shape(n, k, num_group),
-                  make_stride(static_cast<int64_t>(k), Int<1>{}, static_cast<int64_t>(n) * k));
+  // TMA 16U4_ALIGN16B requires globalDim[0] % 128 == 0. At K=320, rows
+  // r and r+64 in each N tile form a 640-element row with a 320-byte stride.
+  static_assert(kRowPack == 1 || (kRowPack == 2 && Config::kIsFp4W));
+  auto W = make_tensor(
+      make_gmem_ptr(reinterpret_cast<const TW *>(w_ptr)),
+      make_shape(n / kRowPack, k * kRowPack, num_group),
+      make_stride(static_cast<int64_t>(k) * kRowPack, Int<1>{}, static_cast<int64_t>(n) * k));
   auto SFA = make_tensor(
       make_gmem_ptr(reinterpret_cast<const TSF *>(a_scale_ptr)),
       make_shape(Int<4>{}, Int<128>{}, num_sf_m, num_tile_k),
@@ -64,7 +65,9 @@ static bool launch_down(void *y_ptr, const void *a_ptr, const void *a_scale_ptr,
                   static_cast<int64_t>(kSFBlockBytes) * num_tile_k * (n / kSFBlockM)));
 
   auto tma_a = make_tma_copy(SM90_TMA_LOAD{}, A, typename Config::CopyBoxA{});
-  auto tma_b = make_tma_copy(SM90_TMA_LOAD{}, W, typename Config::CopyBoxB{});
+  auto box_b = tile_to_shape(UMMA::Layout_K_SW128_Atom<TB>{},
+                             make_shape(Int<kTileN / kRowPack>{}, Int<kTileK>{}));
+  auto tma_b = make_tma_copy(SM90_TMA_LOAD{}, W, box_b);
   auto tma_sfa = make_tma_copy(SM90_TMA_LOAD{}, SFA, typename Config::CopyBoxSF{});
   auto tma_sfb = make_tma_copy(SM90_TMA_LOAD{}, SFW, typename Config::CopyBoxSF{});
 
@@ -89,8 +92,9 @@ static bool launch_down(void *y_ptr, const void *a_ptr, const void *a_scale_ptr,
   config_launch.attrs = attrs;
   config_launch.numAttrs = 1;
 
-  auto kernel = kernels::mxfp8::down_fuse_reduce_kernel<Config, decltype(tma_a), decltype(tma_b),
-                                                        decltype(tma_sfa), decltype(tma_sfb)>;
+  auto kernel =
+      kernels::mxfp8::down_fuse_reduce_kernel<Config, kRowPack, decltype(tma_a), decltype(tma_b),
+                                              decltype(tma_sfa), decltype(tma_sfb)>;
   if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize) !=
       cudaSuccess) {
     return false;
@@ -119,10 +123,19 @@ bool down_fuse_reduce_async(void *y_ptr, const void *a_ptr, const void *a_scale_
   bool launched = false;
   dispatch_tile_m(tile_m, [&](auto kTileM) {
     dispatch_w_type(is_fp4, [&](auto tw) {
-      launched = launch_down<decltype(kTileM)::value, decltype(tw)>(
-          y_ptr, a_ptr, a_scale_ptr, w_ptr, w_scale_ptr, permuted_topk_scale_ptr, seqlens_ptr,
-          cu_seqlens_ptr, tiles_ptr, permuted_idx_to_raw_idx_ptr, num_group, max_tiles, num_topk, n,
-          k, w_cache_hint, a_cache_hint, stream);
+      auto launch = [&](auto pack) {
+        return launch_down<decltype(kTileM)::value, decltype(tw), decltype(pack)::value>(
+            y_ptr, a_ptr, a_scale_ptr, w_ptr, w_scale_ptr, permuted_topk_scale_ptr, seqlens_ptr,
+            cu_seqlens_ptr, tiles_ptr, permuted_idx_to_raw_idx_ptr, num_group, max_tiles, num_topk,
+            n, k, w_cache_hint, a_cache_hint, stream);
+      };
+      if constexpr (sizeof_bits_v<decltype(tw)> == 4 && decltype(kTileM)::value != 64) {
+        if (k % 128 != 0) {
+          launched = launch(Int<2>{});
+          return;
+        }
+      }
+      launched = launch(Int<1>{});
     });
   });
   return launched;
