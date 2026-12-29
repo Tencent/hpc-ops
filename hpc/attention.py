@@ -434,16 +434,14 @@ def attention_decode_fp8(
     split_flag: Tensor = None,
     output: Tensor = None,
 ) -> Tensor:
-    """Computes attention decode using bfloat16 precision.
+    """Computes FP8 attention decode with bfloat16 output.
 
-    This function performs the attention decode computation using custom hardware
-    operations optimized for bfloat16 data type.
     Perform fp8 attention: softmax(Q*K^T * qscale * kscale / sqrt(head_dim)) * V * vscale.
 
     Args:
         q: Query tensor for attention computation
             Shape: [num_batch * num_seq_q, num_head_q, num_dim_qk]
-            Dtype: bfloat16
+            Dtype: float8_e4m3fn
         kcache: Key tensor for attention computation in paged format.
                  Constrainst the unused slots in last block of vcache for each request to be set zeros.
             Shape: [num_blocks, block_size, num_head_kv, num_dim_qk]
@@ -453,7 +451,7 @@ def attention_decode_fp8(
             Shape: [num_blocks, block_size, num_head_kv, num_dim_qk]
             Dtype: float8_e4m3
         qscale: Q fp8 quant scale. Per Token Per Head Fp8 Quant.
-            Shape: [num_batch, num_head_q]
+            Shape: [num_batch * num_seq_q, num_head_q]
             Dtype: float32
         kscale: K fp8 quant scale. Per Tensor Or Per Token Fp8 Quant. When use per-token quant, it will reside in kcache.
             Shape: [1] or Same shape with kvcache, and last n rows store fp32 scale.
@@ -786,4 +784,8 @@ def attention_decode_fp8_fake(
     split_flag=None,
     output=None,
 ):
-    return torch.empty_like(q)
+    if output is not None:
+        return output
+    return torch.empty(
+        (q.size(0), q.size(1), vcache.size(-1)), dtype=torch.bfloat16, device=q.device
+    )

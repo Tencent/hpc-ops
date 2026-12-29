@@ -11,6 +11,31 @@ import math
 from utils import allclose
 
 
+@pytest.mark.skipif(bool(os.getenv("SANITIZER_CHECK")), reason="Fake tensors cannot be replayed")
+@pytest.mark.parametrize("use_output", [False, True])
+def test_attention_decode_fp8_fake(use_output):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        q = torch.empty((2, 8, 128), dtype=torch.float8_e4m3fn, device="cuda")
+        k = torch.empty((1, 64, 1, 128), dtype=q.dtype, device=q.device)
+        v = torch.empty_like(k)
+        block_ids = torch.empty((1, 1), dtype=torch.int32, device=q.device)
+        lengths = torch.empty((1,), dtype=torch.int32, device=q.device)
+        qscale = torch.empty((2, 8), dtype=torch.float32, device=q.device)
+        scale = torch.empty((1,), dtype=torch.float32, device=q.device)
+        output = torch.empty_like(q, dtype=torch.bfloat16) if use_output else None
+        result = hpc.attention_decode_fp8(
+            q, k, v, block_ids, lengths, qscale, scale, scale, mtp=1, output=output
+        )
+
+    assert result.dtype == torch.bfloat16
+    assert result.shape == q.shape
+    assert result.device == q.device
+    if use_output:
+        assert result is output
+
+
 def ref_attn_with_paged_kvcache_func(
     q,
     k,
