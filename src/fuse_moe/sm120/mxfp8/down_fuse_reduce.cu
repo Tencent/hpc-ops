@@ -129,7 +129,7 @@ bool down_fuse_reduce_async(void *y_ptr, const void *a_ptr, const void *a_scale_
             cu_seqlens_ptr, tiles_ptr, permuted_idx_to_raw_idx_ptr, num_group, max_tiles, num_topk,
             n, k, w_cache_hint, a_cache_hint, stream);
       };
-      if constexpr (sizeof_bits_v<decltype(tw)> == 4 && decltype(kTileM)::value != 64) {
+      if constexpr (sizeof_bits_v<decltype(tw)> == 4) {
         if (k % 128 != 0) {
           launched = launch(Int<2>{});
           return;

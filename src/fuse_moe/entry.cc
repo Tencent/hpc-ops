@@ -772,9 +772,9 @@ torch::Tensor fuse_moe_mxfp8_entry(
               padded_rows(128) * 11 <= padded_rows(64) * 12)) {
     tile_m = 128;
   }
-  // The 64-row gate/up specialization produces 256 columns per tile. Use
-  // 128-column tiles when the final 128 columns would otherwise be dropped.
-  if (tile_m == 64 && intermediate_size % 128 != 0) {
+  // Keep small compact batches on 32 rows. Larger ones use the narrow
+  // 64-row gate/up tile with the same row partition as the down projection.
+  if (tile_m == 64 && intermediate_size % 128 != 0 && num_seq_per_group_avg <= 102) {
     tile_m = 32;
   }
   // Evict-first weights only when an expert fits one M tile and the live weights overflow L2.
