@@ -260,6 +260,80 @@ def fuse_moe_blockwise(
     )
 
 
+def pack_mxfp4_moe_weights(
+    gate_up_weight: Tensor,
+    gate_up_scale: Tensor,
+    down_weight: Tensor,
+    down_scale: Tensor,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Prepare packed MXFP4 experts once at load time for fuse_moe_mxfp8.
+
+    Inputs are row-major uint8 tensors. Weights contain two E2M1 values per
+    byte, low nibble first. Scale bytes are UE8M0, one per 32 values.
+    For E experts, hidden H and local intermediate I, pass [E, 2*I, H/2]
+    in [gate; up] order, [E, 2*I, H/32], [E, H, I/2] and [E, H, I/32].
+    H must be a multiple of 128 and I a multiple of 32.
+
+    Returns the four weight arguments in operator order. Each half is padded
+    independently to a multiple of 64 before gate/up interleaving. For I=288
+    this stores 640 gate/up rows and 320 down columns per expert. When the
+    padded width is not a multiple of 128, down weights pair rows r and r+64
+    within each 128-row tile. Down scales stay in logical row order.
+    """
+    for t in (gate_up_weight, gate_up_scale, down_weight, down_scale):
+        if t.dtype != torch.uint8 or t.ndim != 3 or t.device != down_weight.device:
+            raise ValueError("expected 3D uint8 tensors on one device")
+    e, h, packed_k = down_weight.shape
+    inter = 2 * packed_k
+    if min(e, h, inter) == 0 or h % 128 or inter % 32:
+        raise ValueError(
+            "expected positive dimensions, hidden % 128 == 0 and intermediate % 32 == 0"
+        )
+    if gate_up_weight.shape != (e, 2 * inter, h // 2):
+        raise ValueError("gate_up_weight must have shape [E, 2*I, H/2]")
+    if gate_up_scale.shape != (e, 2 * inter, h // 32) or down_scale.shape != (e, h, inter // 32):
+        raise ValueError("expected one scale per 32 weight elements")
+
+    width = (inter + 63) // 64 * 64
+
+    def interleave(t, fill):
+        # Write directly into [gate16, up16, ...] so no padded dense copy is needed.
+        out = t.new_full((e, width // 16, 2, 16, t.size(2)), fill)
+        out[:, : inter // 16].copy_(t.reshape(e, 2, inter // 16, 16, -1).transpose(1, 2))
+        return out.view(e, 2 * width, -1)
+
+    def swizzle(t):
+        # layout_128x4 stores complete 512-byte blocks, including a short final K tile.
+        rows, cols = t.shape[1:]
+        if cols % 4:
+            t = torch.nn.functional.pad(t, (0, 4 - cols % 4), value=127)
+        return (
+            t.reshape(e, rows // 128, 4, 32, -1, 4)
+            .permute(0, 1, 4, 3, 2, 5)
+            .contiguous()
+            .view(e, rows, -1)
+        )
+
+    if width % 128:
+        # TMA needs both the inner extent and the start of each load aligned
+        # to 128 FP4 values. Put the two 64-value tails in one aligned tile.
+        pairs = down_weight.new_zeros((e, h // 128, 64, 2, width // 2))
+        rows = down_weight.reshape(e, h // 128, 2, 64, packed_k)
+        full = width // 2 - 32  # bytes before the last 64 FP4 values
+        pairs[..., 0, :packed_k].copy_(rows[:, :, 0])
+        pairs[..., 1, : packed_k - full].copy_(rows[:, :, 1, :, full:])
+        pairs[..., 1, 32:].copy_(rows[:, :, 1, :, :full])
+        down_weight = pairs.view(e, h // 2, width)
+    elif width != inter:
+        down_weight = torch.nn.functional.pad(down_weight, (0, (width - inter) // 2))
+    return (
+        interleave(gate_up_weight, 0),
+        swizzle(interleave(gate_up_scale, 127)),
+        down_weight.contiguous(),
+        swizzle(down_scale),
+    )
+
+
 def fuse_moe_mxfp8(
     x: Tensor,
     x_scale: Tensor,
@@ -287,10 +361,12 @@ def fuse_moe_mxfp8(
         gate_up_weight_scale: uint8 UE8M0 in flashinfer ``layout_128x4`` of
             [num_expert_local, 2 * intermediate, hidden//32], interleaved like the weight.
         down_weight: fp8_e4m3 [num_expert_local, hidden, intermediate] (mxfp8) or uint8 packed
-            e2m1 [num_expert_local, hidden, intermediate//2] (mxfp4). Must share precision with
-            gate_up_weight.
+            e2m1 [num_expert_local, hidden, intermediate//2] (mxfp4). For mxfp4 with
+            intermediate % 128 == 64, pass the paired [num_expert_local, hidden//2, intermediate]
+            tensor returned by ``pack_mxfp4_moe_weights``. Must share precision with gate_up_weight.
         down_weight_scale: uint8 UE8M0 in ``layout_128x4`` of
-            [num_expert_local, hidden, intermediate//32]
+            [num_expert_local, hidden, intermediate//32], padding the scale
+            columns to a multiple of four before swizzling.
         topk_ids: int32, [num_seq, num_topk], GLOBAL expert ids (out-of-rank ids are filtered)
         topk_scale: float32, [num_seq, num_topk]
         rank_ep: int -- this rank within the EP group
@@ -304,8 +380,10 @@ def fuse_moe_mxfp8(
         bf16 tensor [num_seq, hidden]
 
     Note:
-        hidden and intermediate must be multiples of 128, x 16B aligned, num_expert_local at
-        most 512, and mxfp4 weights 32B aligned. The top-k reduce is fused into the down
+        hidden must be a multiple of 128. The intermediate width must be a multiple of
+        64 for mxfp4 or 128 for mxfp8. See ``pack_mxfp4_moe_weights`` for load-time packing.
+        x must be 16B aligned, num_expert_local at most 512, and mxfp4 weights 32B aligned.
+        The top-k reduce is fused into the down
         epilogue as a bf16 atomic add, so the output is not bit-reproducible across runs.
     """
     return torch.ops.hpc.fuse_moe_mxfp8(

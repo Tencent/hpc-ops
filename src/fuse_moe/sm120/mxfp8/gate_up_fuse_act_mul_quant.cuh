@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
 
     // y's scales, (row, scale col) in layout_128x4: row r's c-th scale sits in block
     // (r / 128, c / 4) at (r % 32) * 16 + (r % 128 / 32) * 4 + c % 4. y carries n / 2 / 32 per row.
-    int num_sf_blk_y = n / 2 / Config::kSFVecSize / kSFPerTile;
+    int num_sf_blk_y = (n / 2 + kTileK - 1) / kTileK;
     auto gYSF = make_tensor(
         make_gmem_ptr(y_scale_ptr),
         make_layout(make_shape(make_shape(_32{}, _4{}, (m_pad + kSFBlockM - 1) / kSFBlockM),
@@ -553,9 +553,14 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
 
           // Each quantization group's scale is written by the even-warp_n warps when merged.
           if ((!kMergeWarps || warp_n % 2 == 0) && ilane % 4 == 0) {
-            store(&gYSF(itile_mg * kTileM + row,
-                        itile_n * kGroupsPerTile + (kMergeWarps ? warp_n / 2 : warp_n)),
-                  sf);
+            int col = itile_n * kGroupsPerTile + (kMergeWarps ? warp_n / 2 : warp_n);
+            store(&gYSF(itile_mg * kTileM + row, col), sf);
+            if constexpr (Config::kIsFp4W && kGroupsPerTile == 2) {
+              // The down load reads a complete four-byte scale word.
+              if (n / 2 % kTileK != 0 && itile_n == n / kTileN - 1) {
+                store(&gYSF(itile_mg * kTileM + row, col + 2), sf);
+              }
+            }
           }
 
 #pragma unroll

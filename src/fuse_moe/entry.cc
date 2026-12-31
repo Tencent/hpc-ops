@@ -703,7 +703,12 @@ torch::Tensor fuse_moe_mxfp8_entry(
                   topk_scale.size(1) == num_topk,
               "topk_ids / topk_scale must be [num_seq, num_topk]");
   TORCH_CHECK(hidden_size % 128 == 0, "hidden must be a multiple of 128");
-  TORCH_CHECK(intermediate_size % 128 == 0, "intermediate must be a multiple of 128");
+  // A packed FP4 row is 32B aligned at a 64-element boundary. Gate/up then
+  // has an integral number of 128-row tiles even for a half down tile.
+  const int inter_alignment = is_fp4 ? 64 : 128;
+  TORCH_CHECK(intermediate_size > 0 && intermediate_size % inter_alignment == 0,
+              "intermediate must be a positive multiple of ", inter_alignment);
+  const int down_scale_cols = ((intermediate_size + 127) / 128) * 4;
   TORCH_CHECK(num_experts > 0 && num_experts <= 512, "num_expert_local must be in [1, 512]");
   TORCH_CHECK(rank_ep >= 0 && num_expert_total >= num_experts * (rank_ep + 1),
               "rank_ep / num_expert_total mismatch");
@@ -722,13 +727,19 @@ torch::Tensor fuse_moe_mxfp8_entry(
                   static_cast<int64_t>(num_experts) * 2 * intermediate_size * (hidden_size / 32),
               "gate_up_weight_scale must be layout_128x4 of [num_expert_local, 2 * "
               "intermediate, hidden / 32]");
-  TORCH_CHECK(down_weight.size(0) == num_experts && down_weight.size(1) == hidden_size &&
-                  down_weight.size(2) == intermediate_size / w_pack,
-              "down_weight must be [num_expert_local, hidden, intermediate (/ 2 for mxfp4)]");
+  // The FP4 TMA descriptor needs a multiple of 128 values in its inner dimension.
+  // Check the paired shape explicitly so a row-major tensor cannot be misread.
+  const int down_rows = intermediate_size % 128 == 0 ? 1 : 2;
+  TORCH_CHECK(down_weight.size(0) == num_experts &&
+                  down_weight.size(1) == hidden_size / down_rows &&
+                  down_weight.size(2) == intermediate_size / w_pack * down_rows,
+              "down_weight must be [", num_experts, ", ", hidden_size / down_rows, ", ",
+              intermediate_size / w_pack * down_rows, "]",
+              down_rows == 2 ? " with paired rows from pack_mxfp4_moe_weights" : "");
   TORCH_CHECK(down_weight_scale.numel() ==
-                  static_cast<int64_t>(num_experts) * hidden_size * (intermediate_size / 32),
-              "down_weight_scale must be layout_128x4 of [num_expert_local, hidden, "
-              "intermediate / 32]");
+                  static_cast<int64_t>(num_experts) * hidden_size * down_scale_cols,
+              "down_weight_scale must use layout_128x4 with ", down_scale_cols,
+              " scale columns per row");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(gate_up_weight_scale.const_data_ptr()) % 16 == 0 &&
                   reinterpret_cast<uintptr_t>(down_weight_scale.const_data_ptr()) % 16 == 0,
               "weight scales must be 16B aligned (TMA)");
@@ -761,6 +772,11 @@ torch::Tensor fuse_moe_mxfp8_entry(
               padded_rows(128) * 11 <= padded_rows(64) * 12)) {
     tile_m = 128;
   }
+  // Keep small compact batches on 32 rows. Larger ones use the narrow
+  // 64-row gate/up tile with the same row partition as the down projection.
+  if (tile_m == 64 && intermediate_size % 128 != 0 && num_seq_per_group_avg <= 102) {
+    tile_m = 32;
+  }
   // Evict-first weights only when an expert fits one M tile and the live weights overflow L2.
   double num_expert_live =
       num_experts * (1.0 - std::pow(1.0 - 1.0 / num_expert_total, total_num_seq));
@@ -774,7 +790,7 @@ torch::Tensor fuse_moe_mxfp8_entry(
   // layout_128x4 with the row count padded to a multiple of 128.
   torch::Tensor down_input = torch::empty({max_tiles * tile_m, intermediate_size}, u8);
   torch::Tensor down_input_scale =
-      torch::empty({(max_tiles * tile_m + 127) / 128 * 128, intermediate_size / 32}, u8);
+      torch::empty({(max_tiles * tile_m + 127) / 128 * 128, down_scale_cols}, u8);
   torch::Tensor permuted_idx_to_raw_idx = torch::empty({total_num_seq}, i32);
   torch::Tensor permuted_topk_scale = torch::empty({total_num_seq}, options.dtype(torch::kFloat32));
   torch::Tensor seqlens = torch::zeros({num_experts}, i32);

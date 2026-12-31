@@ -62,7 +62,8 @@ __device__ __forceinline__ uint4 epi_transpose(const uint32_t (&pairs)[4], uint4
   return v;
 }
 
-template <typename Config, typename TmaA, typename TmaB, typename TmaSFA, typename TmaSFB>
+template <typename Config, int kRowPack, typename TmaA, typename TmaB, typename TmaSFA,
+          typename TmaSFB>
 __global__ void __launch_bounds__(Config::kNumThreads, 1)
     down_fuse_reduce_kernel(const __grid_constant__ TmaA tma_a, const __grid_constant__ TmaB tma_b,
                             const __grid_constant__ TmaSFA tma_sfa,
@@ -133,12 +134,13 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
   auto sSFB = make_tensor(make_smem_ptr(shm_sfb), SLayoutSFB{});
 
   // gmem
+  const int num_tile_k = (k + kTileK - 1) / kTileK;
   auto gA = tma_a.get_tma_tensor(make_shape(m_pad, k));
-  auto gB = tma_b.get_tma_tensor(make_shape(n, k, num_group));
+  auto gB = tma_b.get_tma_tensor(make_shape(n / kRowPack, k * kRowPack, num_group));
   auto gSFA = tma_sfa.get_tma_tensor(
-      make_shape(Int<4>{}, Int<128>{}, (m_pad + kSFBlockM - 1) / kSFBlockM, k / kTileK));
+      make_shape(Int<4>{}, Int<128>{}, (m_pad + kSFBlockM - 1) / kSFBlockM, num_tile_k));
   auto gSFB = tma_sfb.get_tma_tensor(
-      make_shape(Int<4>{}, Int<128>{}, n / kSFBlockM, k / kTileK, num_group));
+      make_shape(Int<4>{}, Int<128>{}, n / kSFBlockM, num_tile_k, num_group));
 
   // tma
   auto btma_a = tma_a.get_slice(0);
@@ -149,16 +151,13 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
   auto tAg = btma_a.partition_S(gA);  // (V, M, K)
   auto tAs = btma_a.partition_D(sA);  // (V, M, K, kStageAB)
 
-  auto tBg = btma_b.partition_S(gB);  // (V, N, K, G)
-  auto tBs = btma_b.partition_D(sB);  // (V, N, K, kStageAB)
+  auto tBs = btma_b.partition_D(sB);  // (V, kRowPack, 1, kStageAB)
 
   auto tSFAg = btma_sfa.partition_S(gSFA);  // (V, 1, 1, M / 128, K)
   auto tSFAs = btma_sfa.partition_D(sSFA);  // (V, 1, 1, kStageAB)
 
   auto tSFBg = btma_sfb.partition_S(gSFB);  // (V, 1, 1, N / 128, K, G)
   auto tSFBs = btma_sfb.partition_D(sSFB);  // (V, 1, 1, 1, kStageAB)
-
-  int num_tile_k = k / kTileK;
 
   // A + B + SFA + SFB
   constexpr int kTransactionBytes =
@@ -270,6 +269,22 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
           break;
         }
 
+        // The two 64-row loads restore the original N order in shared memory
+        // with the same total transaction bytes as one 128-row load.
+        auto load_b = [&](int tile_k, int stage) {
+#pragma unroll
+          for (int part = 0; part < kRowPack; ++part) {
+            // A 16U4_ALIGN16B load must start at a multiple of 128, even for
+            // the second row. Both halves read the same aligned tail tile.
+            int src_k = tile_k;
+            if (part == 1 && tile_k != num_tile_k - 1) {
+              src_k += num_tile_k;
+            }
+            auto tBg = btma_b.partition_S(gB);
+            cute::copy(tma_b.with(shmab_readable[stage], 0, w_cache_hint),
+                       tBg(_, itile_n, src_k, igroup), tBs(_, part, 0, stage));
+          }
+        };
         int itile_k = 0;
         if (!dep_ready) {
           // The first stages are still free: fill their B/SFB now, A/SFA once gate_up is done.
@@ -277,8 +292,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 #pragma unroll 1
           for (; itile_k < num_pre; itile_k++) {
             set_barrier_transaction_bytes(shmab_readable[itile_k], kTransactionBytes);
-            cute::copy(tma_b.with(shmab_readable[itile_k], 0, w_cache_hint),
-                       tBg(_, itile_n, itile_k, igroup), tBs(_, 0, 0, itile_k));
+            load_b(itile_k, itile_k);
             cute::copy(tma_sfb.with(shmab_readable[itile_k]),
                        tSFBg(_, 0, 0, itile_n, itile_k, igroup), tSFBs(_, 0, 0, 0, itile_k));
           }
@@ -303,8 +317,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 
           cute::copy(tma_a.with(shmab_readable[ismem_write], 0, a_cache_hint),
                      tAg(_, itile_mg, itile_k), tAs(_, 0, 0, ismem_write));
-          cute::copy(tma_b.with(shmab_readable[ismem_write], 0, w_cache_hint),
-                     tBg(_, itile_n, itile_k, igroup), tBs(_, 0, 0, ismem_write));
+          load_b(itile_k, ismem_write);
           cute::copy(tma_sfa.with(shmab_readable[ismem_write], 0, a_cache_hint),
                      tSFAg(_, 0, 0, itile_mg / kTilePerSFBlock, itile_k),
                      tSFAs(_, 0, 0, ismem_write));
@@ -394,11 +407,22 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 
 #pragma unroll
           for (int ik = 0; ik < (kNumValidM > 0 ? kTileK / 32 : 0); ik++) {
+            // The tail tile holds the last 64 values of each row. Warps
+            // computing columns 64..127 take the second half for B only.
+            int b_k = ik;
+            if constexpr (kRowPack == 2) {
+              if (itile_k == num_tile_k - 1) {
+                if (ik >= 2) {
+                  continue;
+                }
+                b_k += warp_n >= 2 ? 2 : 0;
+              }
+            }
 #pragma unroll
             for (int im = 0; im < kNumValidM; im++) {
               cute::copy(tiled_copy_a, tAsA(_, im, ik, ismem_read), tArA(_, im, ik));
             }
-            cute::copy(tiled_copy_b, tBsB(_, _, ik, ismem_read), tBrB(_, _, ik));
+            cute::copy(tiled_copy_b, tBsB(_, _, b_k, ismem_read), tBrB(_, _, ik));
             // fp4: ldmatrix leaves each value in a byte's low 4 bits, the MMA reads bits [5:2]
             fp4_shift_B(typename TiledMma::MMA_Op{}, tCrB(_, _, ik));
 

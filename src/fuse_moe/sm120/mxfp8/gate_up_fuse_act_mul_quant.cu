@@ -16,7 +16,7 @@ namespace fuse_moe {
 
 using namespace cute;  // NOLINT
 
-template <int kTileM_, typename TW>
+template <typename Config>
 static bool launch_gate_up(void *y_ptr, void *y_scale_ptr, const void *x_ptr,
                            const void *x_scale_ptr, const void *w_ptr, const void *w_scale_ptr,
                            const void *seqlens_ptr, const void *cu_seqlens_ptr,
@@ -24,7 +24,7 @@ static bool launch_gate_up(void *y_ptr, void *y_scale_ptr, const void *x_ptr,
                            int num_group, int max_tiles, int num_topk, int n, int k, float limit,
                            TMA::CacheHintSm90 w_cache_hint, TMA::CacheHintSm90 a_cache_hint,
                            cudaStream_t stream) {
-  using Config = GateUpConfig<kTileM_, TW>;
+  using TW = typename Config::TW;
   using TA = typename Config::TA;
   using TB = typename Config::TB;
   using TC = typename Config::TC;
@@ -110,10 +110,20 @@ bool gate_up_fuse_act_mul_quant_async(void *y_ptr, void *y_scale_ptr, const void
   bool launched = false;
   dispatch_tile_m(tile_m, [&](auto kTileM) {
     dispatch_w_type(is_fp4, [&](auto tw) {
-      launched = launch_gate_up<decltype(kTileM)::value, decltype(tw)>(
-          y_ptr, y_scale_ptr, x_ptr, x_scale_ptr, w_ptr, w_scale_ptr, seqlens_ptr, cu_seqlens_ptr,
-          tiles_ptr, permuted_idx_to_raw_idx_ptr, num_group, max_tiles, num_topk, n, k, limit,
-          w_cache_hint, a_cache_hint, stream);
+      auto launch = [&](auto config) {
+        return launch_gate_up<decltype(config)>(
+            y_ptr, y_scale_ptr, x_ptr, x_scale_ptr, w_ptr, w_scale_ptr, seqlens_ptr, cu_seqlens_ptr,
+            tiles_ptr, permuted_idx_to_raw_idx_ptr, num_group, max_tiles, num_topk, n, k, limit,
+            w_cache_hint, a_cache_hint, stream);
+      };
+      if constexpr (decltype(kTileM)::value == 64 && sizeof_bits_v<decltype(tw)> == 4) {
+        if (n % 256 != 0) {
+          // Compact FP4 has an odd number of 128-column gate/up blocks.
+          launched = launch(GroupGemmMxfp8Config<uint8_t, decltype(tw), 64, 128, 128>{});
+          return;
+        }
+      }
+      launched = launch(GateUpConfig<decltype(kTileM)::value, decltype(tw)>{});
     });
   });
   return launched;
