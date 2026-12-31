@@ -344,7 +344,7 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
       for (int itile_k = 0; itile_k < num_tile_k; itile_k++) {
         wait_barrier(shmab_writable[ismem_write], phase);
 
-        // Padding rows are left as they are: the MMA warps skip their 16-row blocks.
+        // Padding values stay within their own rows and are discarded by down.
         const auto *src = x_ptr + itile_k * kTileK + ichunk * 16;
         uint32_t dst = dst0 + ismem_write * kStageBytesA;
 #pragma unroll
@@ -448,8 +448,13 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1) gate_up_fuse_act_mul_q
       clear(acc);
       int seqlen = seqlens_ptr[igroup];
 
-      // Skip this warp's 16-row blocks past the valid rows.
+      // Count this warp's valid 16-row blocks.
       int num_valid_m = (seqlen - itile_m * kTileM - warp_m * 16 + 31) / 32;
+      // The one- and three-fragment MXFP4 loops can give incorrect results on SM120.
+      // Extra accumulator rows belong to padding and are never reduced.
+      if constexpr (Config::kIsFp4W && kTileM == 128) {
+        num_valid_m = (num_valid_m + 1) & ~1;
+      }
       dispatch_num_valid_m<kNumM>(num_valid_m, [&](auto valid_m) {
         constexpr int kNumValidM = decltype(valid_m)::value;
         for (int itile_k = 0; itile_k < num_tile_k; itile_k++) {
