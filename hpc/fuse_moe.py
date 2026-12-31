@@ -315,11 +315,14 @@ def pack_mxfp4_moe_weights(
         )
 
     if width % 128:
-        # TMA 16U4_ALIGN16B requires a multiple of 128 values in the inner
-        # dimension. Pack two half-tile rows together without rounding up K.
+        # TMA needs both the inner extent and the start of each load aligned
+        # to 128 FP4 values. Put the two 64-value tails in one aligned tile.
         pairs = down_weight.new_zeros((e, h // 128, 64, 2, width // 2))
         rows = down_weight.reshape(e, h // 128, 2, 64, packed_k)
-        pairs[..., :packed_k].copy_(rows.transpose(2, 3))
+        full = width // 2 - 32  # bytes before the last 64 FP4 values
+        pairs[..., 0, :packed_k].copy_(rows[:, :, 0])
+        pairs[..., 1, : packed_k - full].copy_(rows[:, :, 1, :, full:])
+        pairs[..., 1, 32:].copy_(rows[:, :, 1, :, :full])
         down_weight = pairs.view(e, h // 2, width)
     elif width != inter:
         down_weight = torch.nn.functional.pad(down_weight, (0, (width - inter) // 2))

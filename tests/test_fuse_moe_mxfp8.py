@@ -322,7 +322,9 @@ def test_compact_mxfp4_experts(num_seq, inter):
     if width % 128:
         assert packed[2].shape == (experts, hidden // 2, width)
         pairs = packed[2].view(experts, hidden // 128, 64, 2, width // 2)
-        rows = pairs.transpose(2, 3).reshape(experts, hidden, width // 2)
+        # The second row stores its last 32 bytes first to align both TMA reads.
+        second = pairs[..., 1, :].roll(-32, dims=-1)
+        rows = torch.stack((pairs[..., 0, :], second), dim=2).reshape(experts, hidden, width // 2)
         assert torch.equal(rows[..., : inter // 2], down[0])
         assert torch.count_nonzero(rows[..., inter // 2 :]) == 0
         with pytest.raises(RuntimeError, match="paired rows"):

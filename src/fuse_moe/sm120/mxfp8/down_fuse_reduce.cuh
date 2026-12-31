@@ -274,10 +274,15 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
         auto load_b = [&](int tile_k, int stage) {
 #pragma unroll
           for (int part = 0; part < kRowPack; ++part) {
-            auto src = domain_offset(make_coord(0, part * k, 0), gB);
-            auto tBg = btma_b.partition_S(src);
+            // A 16U4_ALIGN16B load must start at a multiple of 128, even for
+            // the second row. Both halves read the same aligned tail tile.
+            int src_k = tile_k;
+            if (part == 1 && tile_k != num_tile_k - 1) {
+              src_k += num_tile_k;
+            }
+            auto tBg = btma_b.partition_S(gB);
             cute::copy(tma_b.with(shmab_readable[stage], 0, w_cache_hint),
-                       tBg(_, itile_n, tile_k, igroup), tBs(_, part, 0, stage));
+                       tBg(_, itile_n, src_k, igroup), tBs(_, part, 0, stage));
           }
         };
         int itile_k = 0;
@@ -402,18 +407,22 @@ __global__ void __launch_bounds__(Config::kNumThreads, 1)
 
 #pragma unroll
           for (int ik = 0; ik < (kNumValidM > 0 ? kTileK / 32 : 0); ik++) {
-            // The final 64 values come from the next half of the pair or
-            // TMA zero fill. Neither they nor their scale slots enter MMA.
+            // The tail tile holds the last 64 values of each row. Warps
+            // computing columns 64..127 take the second half for B only.
+            int b_k = ik;
             if constexpr (kRowPack == 2) {
-              if (ik >= 2 && itile_k == num_tile_k - 1) {
-                continue;
+              if (itile_k == num_tile_k - 1) {
+                if (ik >= 2) {
+                  continue;
+                }
+                b_k += warp_n >= 2 ? 2 : 0;
               }
             }
 #pragma unroll
             for (int im = 0; im < kNumValidM; im++) {
               cute::copy(tiled_copy_a, tAsA(_, im, ik, ismem_read), tArA(_, im, ik));
             }
-            cute::copy(tiled_copy_b, tBsB(_, _, ik, ismem_read), tBrB(_, _, ik));
+            cute::copy(tiled_copy_b, tBsB(_, _, b_k, ismem_read), tBrB(_, _, ik));
             // fp4: ldmatrix leaves each value in a byte's low 4 bits, the MMA reads bits [5:2]
             fp4_shift_B(typename TiledMma::MMA_Op{}, tCrB(_, _, ik));
 
